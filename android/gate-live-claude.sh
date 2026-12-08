@@ -56,7 +56,7 @@
 #
 # ⚠️ LIVE-VALIDATED BY QA (task #3): the @qa-tune prompts/pane/timings and the real-server
 #    topology (server launch/profile, session spawn, enroll route) are confirmed against the
-#    real emulator+server+Claude on 2.1.169. The orchestration + pass/fail semantics are fixed.
+#    real emulator+server+Claude on 2.1.337. The orchestration + pass/fail semantics are fixed.
 set -euo pipefail
 
 : "${GATE_DIR:?gate-live-claude.sh must be invoked by gate.sh (GATE_DIR unset)}"
@@ -330,7 +330,7 @@ fi
 raise_and_assert_pane() {
   local kind="$1" prompt="$2" cap="$GATE_DIR/log/live-$kind.tail"
   log "raising a live $kind AskUserQuestion"
-  # Prompts are QA-live-validated on Claude Code 2.1.169 (the sheet renders ~20-24s after
+  # Prompts are QA-live-validated on Claude Code 2.1.337 (the sheet renders ~20-24s after
   # send; the default GATE_LIVE_TIMEOUT=90 is comfortable).
   dexec tmux send-keys -t "$PANE" -l "$prompt"
   dexec tmux send-keys -t "$PANE" Enter
@@ -373,7 +373,7 @@ dismiss_pending() {
 }
 
 # ── per shape: raise → assert pane → render WHILE pending → dismiss ────────────────
-# Prompt wording confirmed live on 2.1.169 (QA A0) to reliably make Claude call
+# Prompt wording confirmed live on 2.1.337 (QA A0) to reliably make Claude call
 # AskUserQuestion and BLOCK, without doing anything else first (which would eat the turn).
 # `|`-delimited (the prompts contain no `|`); first field = kind, remainder = prompt.
 for spec in \

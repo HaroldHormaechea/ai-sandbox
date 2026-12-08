@@ -18,5 +18,5 @@ package com.aisandbox.android.terminal
 object ClaudeTuiPin {
 
     /** The Claude Code TUI build the terminal composer behaviours are verified against. */
-    const val PINNED_CLAUDE_VERSION: String = "2.1.169"
+    const val PINNED_CLAUDE_VERSION: String = "2.1.337"
 }

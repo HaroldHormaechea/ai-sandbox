@@ -245,7 +245,7 @@ Build-time, the image fetches three things from the network alongside Debian `ap
 
 ### Claude Code version pin
 
-`@anthropic-ai/claude-code` is **pinned** to a specific, gate-verified version (currently **`2.1.169`**) via the `CLAUDE_CODE_VERSION` build arg in `SandboxDockerfile`. It used to install rolling-latest, but ai-sandbox scrapes Claude Code's terminal pane and transcript to surface pending `AskUserQuestion` prompts in the Android app, and an unpinned upgrade would silently drift that TUI/transcript shape out from under the scraper — breaking question delivery on every release that changed the shape (UC-50, UC-97).
+`@anthropic-ai/claude-code` is **pinned** to a specific, gate-verified version (currently **`2.1.337`**) via the `CLAUDE_CODE_VERSION` build arg in `SandboxDockerfile`. It used to install rolling-latest, but ai-sandbox scrapes Claude Code's terminal pane and transcript to surface pending `AskUserQuestion` prompts in the Android app, and an unpinned upgrade would silently drift that TUI/transcript shape out from under the scraper — breaking question delivery on every release that changed the shape (UC-50, UC-97).
 
 **The only lever that changes a sandbox's Claude Code version is an image rebuild** (`docker compose build`, e.g. via `aisandboxctl onboard --rebuild-image` or a server `.deb` upgrade that rebuilds the image). The management-server self-updater (`ai-sandbox-updater.sh`) updates the `ai-sandbox-server` `.deb` **only** — it never runs npm and never touches Claude Code. So an already-running sandbox keeps its pinned version until you rebuild the image; there is no in-place Claude Code auto-update, by design.
 

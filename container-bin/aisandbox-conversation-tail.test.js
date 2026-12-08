@@ -1565,7 +1565,7 @@ test('UC-49 looksLikePendingAskUserQuestion — empty / null / non-string input 
 test('UC-49 PENDING_QUESTION_CHROME stays pinned to the Claude build (lock-step with InputInjectionService)', () => {
   // The matcher is version-pinned; a TUI restyle is a one-line bump here. This
   // pins the documented pinned version so a silent drift is caught.
-  assert.strictEqual(helper.PENDING_QUESTION_CHROME.pinnedClaudeVersion, '2.1.169');
+  assert.strictEqual(helper.PENDING_QUESTION_CHROME.pinnedClaudeVersion, '2.1.337');
 });
 
 // ════════════════════════════════════════════════════════════════════════════

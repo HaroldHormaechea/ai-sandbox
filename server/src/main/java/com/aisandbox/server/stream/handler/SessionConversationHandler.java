@@ -325,7 +325,7 @@ public class SessionConversationHandler implements WebSocketHandler {
      * in-app answer can derive its option spec), and emit the PendingPrompt — UNLESS a
      * transcript-derived prompt already fired this turn ({@link
      * ConvCtx#transcriptPromptThisTurn}), in which case the transcript path owns the
-     * sheet and the pane signal is suppressed (no double sheet). On claude 2.1.169 the
+     * sheet and the pane signal is suppressed (no double sheet). On claude 2.1.337 the
      * transcript path never fires, so the pane signal is what delivers the question.
      *
      * <p><b>UC-55 — multi-question recovery (eager).</b> A multi-question batch arrives
