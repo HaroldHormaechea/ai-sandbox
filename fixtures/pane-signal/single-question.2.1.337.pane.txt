@@ -1,0 +1,63 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · Claude Max
+ ▝▝   ▝▝   /tmp/uc97-recapture/proj
+
+  Updated: 63 features, 381 fixes, 146 other changes
+  code.claude.com/docs/en/changelog for details
+
+
+∷ Autocompact is on auto, near 400k, for your 1M models · /autocompact to change
+
+❯ Use the AskUserQuestion tool right now to ask me a single question: do I prefer the color red or the color blue? Provide exactly those two options. Do
+  not do anything else first.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Color
+
+Do you prefer the color red or the color blue?
+
+❯ 1. Red
+     You prefer the color red.
+  2. Blue
+     You prefer the color blue.
+  3. Type something.
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

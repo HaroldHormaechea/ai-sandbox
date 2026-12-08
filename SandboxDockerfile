@@ -36,7 +36,7 @@ ARG GITLEAKS_VERSION=8.21.0
 # value in lock-step with InputInjectionService.PINNED_CLAUDE_VERSION, the two helper
 # `pinnedClaudeVersion` constants, CONVERSATION_PROTOCOL.md, and PROJECT_BRIEF.md
 # (stack.versions.claude_code).
-ARG CLAUDE_CODE_VERSION=2.1.169
+ARG CLAUDE_CODE_VERSION=2.1.337
 # BuildKit auto-populates TARGETARCH (amd64 / arm64 / ...). Used below to pick
 # the right RTK release tarball.
 ARG TARGETARCH

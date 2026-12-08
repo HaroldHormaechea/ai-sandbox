@@ -1449,7 +1449,7 @@ function deriveWorking(lines) {
 /**
  * UC-49 — visible-pane chrome of a LIVE, awaiting-answer AskUserQuestion sheet,
  * PINNED to the Claude Code TUI build in
- * {@code InputInjectionService.PINNED_CLAUDE_VERSION} (2.1.169). The transcript
+ * {@code InputInjectionService.PINNED_CLAUDE_VERSION} (2.1.337). The transcript
  * tail CANNOT see a pending question — the UC-48 live finding proved Claude does
  * not persist the blocking assistant turn while it waits — so the only reliable
  * signal is the rendered screen, which is why {@link conversationName} scrapes
@@ -1458,7 +1458,7 @@ function deriveWorking(lines) {
  */
 const PENDING_QUESTION_CHROME = {
   // Kept in lock-step with InputInjectionService.PINNED_CLAUDE_VERSION.
-  pinnedClaudeVersion: '2.1.169',
+  pinnedClaudeVersion: '2.1.337',
   // Free-text / chat-instead affordance rows the AskUserQuestion sheet renders
   // (single AND multi-question): "Type something" is the free-text "Other" row
   // (always the last option); "Chat about this" sits outside the option ring.
@@ -1528,7 +1528,7 @@ function capturePaneText() {
  * delivered live too (AC6). PINNED to {@link PENDING_QUESTION_CHROME.pinnedClaudeVersion}.
  */
 const PLAN_APPROVAL_CHROME = {
-  pinnedClaudeVersion: '2.1.169',
+  pinnedClaudeVersion: '2.1.337',
   // The plan-mode "proceed?" prompt markers. "keep planning" is the highly
   // specific Reject option label; "Ready to code?"/"Would you like to proceed?"
   // are the prompt headers across builds.
@@ -2102,7 +2102,7 @@ async function streamLoop() {
     }
 
     // UC-50 — pane-signal pending-prompt detection. The transcript CANNOT see a
-    // blocking AskUserQuestion / ExitPlanMode on claude 2.1.169 (the assistant turn
+    // blocking AskUserQuestion / ExitPlanMode on claude 2.1.337 (the assistant turn
     // is buffered in memory until the answer, never written), so the residual
     // idle-flush above has nothing to flush. The reliable signal is the rendered
     // pane (the same class of signal UC-49 proved for the sessions-list "?"). We

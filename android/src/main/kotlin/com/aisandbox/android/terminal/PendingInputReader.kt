@@ -24,7 +24,7 @@ import com.termux.terminal.TerminalEmulator
  * marker, which is exactly what distinguishes the bordered input row from an
  * unbordered menu/option row (e.g. {@code ❯ 1. Red}).
  *
- * <p><b>TUI-pinned to Claude Code {@code 2.1.169}</b> (kept in lock-step with the
+ * <p><b>TUI-pinned to Claude Code {@code 2.1.337}</b> (kept in lock-step with the
  * server pin — see
  * {@link com.aisandbox.android.terminal.ClaudeTuiPin#PINNED_CLAUDE_VERSION}). The
  * chrome glyphs below are the pin surface; a version bump re-verifies them.
