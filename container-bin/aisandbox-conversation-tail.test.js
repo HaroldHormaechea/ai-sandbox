@@ -1473,7 +1473,7 @@ test('UC-48 deriveWorking — optional live-corpus smoke over real transcripts (
 // live finding). It requires CO-OCCURRING chrome: an affordance row ("Type
 // something" / "Chat about this") PLUS either the option cursor ❯ (single sheet)
 // OR the multi-question wizard tab strip (Submit + a checkbox glyph). ExitPlanMode
-// is explicitly excluded. The fixtures below approximate the real 2.1.169 chrome;
+// is explicitly excluded. The fixtures below approximate the real 2.1.337 chrome;
 // the EXACT tokens are locked against a REAL pending ask in the live capture-pane
 // gate (see the QA live-gate report) — these unit fixtures pin the predicate's
 // logic (co-occurrence, exclusion, single-vs-multi, empty/null).
@@ -1573,7 +1573,7 @@ test('UC-49 PENDING_QUESTION_CHROME stays pinned to the Claude build (lock-step 
 //
 // The UC-49 constants above are hand-authored APPROXIMATIONS of the chrome. These
 // tests read the VERBATIM `tmux capture-pane -p` bytes captured from a LIVE Claude
-// Code 2.1.169 session blocked on each real prompt (see
+// Code 2.1.337 session blocked on each real prompt (see
 // `fixtures/pane-signal/README.md` for provenance + capture method). Because the
 // bytes are the real pinned TUI, they turn RED if a future Claude Code version
 // restyles the pending-question / plan-approval chrome out from under
@@ -1583,21 +1583,21 @@ test('UC-49 PENDING_QUESTION_CHROME stays pinned to the Claude build (lock-step 
 
 const PANE_FIXTURE_DIR = path.join(__dirname, '..', 'fixtures', 'pane-signal');
 const readPaneFixture = (name) => fs.readFileSync(path.join(PANE_FIXTURE_DIR, name), 'utf8');
-const UC97_REAL_SINGLE_PANE = readPaneFixture('single-question.2.1.169.pane.txt');
-const UC97_REAL_MULTI_PANE = readPaneFixture('multi-question.2.1.169.pane.txt');
-const UC97_REAL_EXITPLAN_PANE = readPaneFixture('exitplanmode.2.1.169.pane.txt');
+const UC97_REAL_SINGLE_PANE = readPaneFixture('single-question.2.1.337.pane.txt');
+const UC97_REAL_MULTI_PANE = readPaneFixture('multi-question.2.1.337.pane.txt');
+const UC97_REAL_EXITPLAN_PANE = readPaneFixture('exitplanmode.2.1.337.pane.txt');
 
-test('UC-97 C1 — REAL 2.1.169 single-select AskUserQuestion pane is detected as pending (AC10 drift guard)', () => {
+test('UC-97 C1 — REAL 2.1.337 single-select AskUserQuestion pane is detected as pending (AC10 drift guard)', () => {
   assert.strictEqual(helper.looksLikePendingAskUserQuestion(UC97_REAL_SINGLE_PANE), true);
   // ExitPlanMode exclusion must NOT fire on a genuine question pane.
   assert.strictEqual(helper.looksLikePendingPlanApproval(UC97_REAL_SINGLE_PANE), false);
 });
 
-test('UC-97 C1 — REAL 2.1.169 multi-question wizard pane is detected as pending (AC10 drift guard)', () => {
+test('UC-97 C1 — REAL 2.1.337 multi-question wizard pane is detected as pending (AC10 drift guard)', () => {
   assert.strictEqual(helper.looksLikePendingAskUserQuestion(UC97_REAL_MULTI_PANE), true);
 });
 
-test('UC-97 C1 — REAL 2.1.169 ExitPlanMode pane is plan-approval, NOT an AskUserQuestion (exclusion holds live)', () => {
+test('UC-97 C1 — REAL 2.1.337 ExitPlanMode pane is plan-approval, NOT an AskUserQuestion (exclusion holds live)', () => {
   assert.strictEqual(helper.looksLikePendingPlanApproval(UC97_REAL_EXITPLAN_PANE), true);
   assert.strictEqual(helper.looksLikePendingAskUserQuestion(UC97_REAL_EXITPLAN_PANE), false);
 });
@@ -1618,24 +1618,56 @@ test('UC-97 C1 — parsePendingPrompt recognizes the REAL multi-question wizard 
   assert.ok(/Favorite color/.test(blob) && /Favorite size/.test(blob), 'expected both wizard headers in the parsed payload');
 });
 
-// UC-97 (AC3) — REAL 80-column plan-approval pane where the marker phrase WRAPS. Live
-// validation surfaced that the session container's tmux `main` runs at width 80, where
-// "Claude has written up a plan and is ready to execute. Would you like to / proceed?"
-// spans two lines — a single-line marker regex misses it and the plan sheet never renders.
-// The fix flattens whitespace/newlines before the marker test; this fixture (captured live
-// at width 80 on 2.1.169) locks it so an 80-col plan-wrap can never silently regress again.
-const UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE = readPaneFixture('exitplanmode-wrapped-80col.2.1.169.pane.txt');
+// UC-97 (AC3) — REAL width-80 plan-approval pane. The session container's tmux `main` runs
+// at width 80. On 2.1.169 the marker was embedded in the long sentence "Claude has written
+// up a plan and is ready to execute. Would you like to / proceed?", which WRAPPED at 80 so a
+// single-line marker regex missed it — hence looksLikePendingPlanApproval flattens whitespace/
+// newlines before the marker test.
+//
+// On 2.1.337 the plan-approval chrome CHANGED (live re-capture, UC-97 Phase B): the marker
+// "Would you like to proceed?" now renders on its OWN short line (it no longer wraps at 80),
+// and the long APPROVAL OPTION ("Yes, and switch to BYPASS PERMISSIONS … for this / session")
+// is what wraps instead. The reject option is now "Tell Claude what to change" (was "No, keep
+// planning"). Detection still holds because the marker ("Ready to code?" / "Would you like to
+// proceed?") is unchanged. This fixture is a genuine width-80 capture of the 2.1.337 approval;
+// the whitespace-flatten itself is regression-locked by the SYNTHETIC wrapped-marker pane in
+// the test immediately below (which preserves the 2.1.169 wrap failure mode on purpose).
+const UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE = readPaneFixture('exitplanmode-wrapped-80col.2.1.337.pane.txt');
 
-test('UC-97 AC3 — REAL 80-col WRAPPED ExitPlanMode pane is detected (width-robust; would fail a single-line marker)', () => {
-  // Guard: the fixture genuinely wraps — the contiguous marker phrase is NOT present on one line.
+test('UC-97 AC3 — REAL width-80 ExitPlanMode plan-approval pane is detected (genuine 80-col capture)', () => {
+  // Guard: a genuine width-80 capture — the long BYPASS-PERMISSIONS approval option wraps.
   assert.ok(
-    !/Would you like to proceed\?/.test(UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE),
-    'fixture must be genuinely wrapped (no contiguous "Would you like to proceed?") — else it does not exercise the width-robustness fix',
+    /for this\s*\n\s*session/.test(UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE),
+    'fixture must be a genuine 80-col capture (the long approval option wraps across two lines)',
   );
-  // The width-robust predicate flattens the wrap and detects the plan approval.
+  // The plan approval is detected...
   assert.strictEqual(helper.looksLikePendingPlanApproval(UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE), true);
-  // No collision: a plan approval is never mis-detected as an AskUserQuestion.
+  // ...and never mis-detected as an AskUserQuestion.
   assert.strictEqual(helper.looksLikePendingAskUserQuestion(UC97_REAL_EXITPLAN_WRAPPED_80COL_PANE), false);
+});
+
+test('UC-97 AC3 — width-robustness: a plan-approval marker that WRAPS across lines is still detected (flatten regression)', () => {
+  // Synthetic pane preserving the 2.1.169 failure mode: the contiguous marker "Would you like
+  // to proceed?" is split across two physical lines (as it wrapped at width 80 on 2.1.169).
+  // 2.1.337's real chrome no longer wraps this phrase, so this synthetic pane keeps the
+  // whitespace-flatten in looksLikePendingPlanApproval covered — a wrapped marker can never
+  // silently regress again.
+  const wrapped = [
+    '  Claude has written up a plan and is ready to execute. Would you like to',
+    '  proceed?',
+    '',
+    '  ❯ 1. Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this',
+    '       session',
+    '    2. Yes, manually approve edits',
+    '    3. Tell Claude what to change',
+  ].join('\n');
+  // Guard: the marker genuinely wraps (no contiguous phrase on one line).
+  assert.ok(
+    !/Would you like to proceed\?/.test(wrapped),
+    'marker must be split across lines to exercise the flatten',
+  );
+  assert.strictEqual(helper.looksLikePendingPlanApproval(wrapped), true);
+  assert.strictEqual(helper.looksLikePendingAskUserQuestion(wrapped), false);
 });
 
 // Mutual exclusion + the 3-line output contract. Composes the TWO real production
