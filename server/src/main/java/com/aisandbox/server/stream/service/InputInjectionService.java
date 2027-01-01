@@ -88,28 +88,38 @@ public class InputInjectionService {
 
     /**
      * UC-102 (Bug 1) — the composer-ready footer affordances. The composer footer is drawn when
-     * ANY of these is present (default OR bypass footer). Presence is necessary but NOT sufficient
-     * for readiness: the bypass footer PERSISTS underneath the boot / trust / login / onboarding /
-     * question overlays, so {@link #promptReady} additionally requires NO {@link
-     * #BLOCKING_OVERLAY_MARKERS} to be present.
+     * ANY of these is present (default OR bypass footer), and — QA-verified against the real
+     * 2.1.337/2.1.169 captures — every blocking overlay (boot / trust / login / onboarding /
+     * question / plan-approval) REPLACES the footer rather than layering over it, so footer-presence
+     * is the primary readiness signal: it is absent on exactly the screens that are not ready.
+     * {@link #promptReady} additionally requires NO {@link #BLOCKING_OVERLAY_MARKERS} as
+     * defense-in-depth (see that field's doc).
      */
     public static final List<String> COMPOSER_FOOTER_MARKERS = List.of(PROMPT_READY_MARKER, BYPASS_FOOTER_MARKER);
 
     /**
      * UC-102 (Bug 1) — affordance substrings of the blocking overlays Claude Code can draw OVER a
-     * bypass session before (or instead of) the interactive composer. This NOT-overlay guard is
-     * <b>load-bearing</b> for AC3: because the bypass footer is always present, a footer-only match
-     * would wrongly fire TRUE on every one of these screens; any of these markers forces
+     * bypass session before (or instead of) the interactive composer. Any of these present forces
      * {@link #promptReady} to return {@code false}. Each fragment is matched on the same
      * whitespace-flattened/case-folded capture as the footer markers.
      *
+     * <p><b>This guard is defense-in-depth, not the primary AC3 rejecter.</b> QA verified against
+     * the real captured panes (2.1.337 AND 2.1.169) that every one of these overlays REPLACES the
+     * composer footer — the trust/login/onboarding/question/plan-approval screen does NOT render the
+     * bypass footer underneath. So {@link #promptReady} already rejects them via footer-ABSENCE (the
+     * {@link #COMPOSER_FOOTER_MARKERS} positive fails). This marker list is belt-and-suspenders
+     * against a hypothetical future build where a footer co-renders with an overlay; it is cheap and
+     * correct to keep, but readiness does not depend on any of these matching today.
+     *
      * <p>Coverage (pinned to {@link #PINNED_CLAUDE_VERSION}):
      * <ul>
-     *   <li><b>trust folder</b> prompt — {@code "do you trust the files"};</li>
+     *   <li><b>trust folder</b> prompt — {@code "quick safety check"} (the real 2.1.337/2.1.169
+     *       wording is {@code "Quick safety check: Is this a project you created or one you
+     *       trust?"}, QA-confirmed);</li>
      *   <li><b>login / auth method</b> picker — {@code "select login method"}, {@code "claude
-     *       account with subscription"}, {@code "paste code here"};</li>
+     *       account with subscription"}, {@code "paste code here"} (best-effort fragments);</li>
      *   <li><b>onboarding</b> (theme / terminal setup) — {@code "let's get started"}, {@code
-     *       "choose the text style"}, {@code "choose the option that looks best"};</li>
+     *       "choose the text style"}, {@code "choose the option that looks best"} (best-effort);</li>
      *   <li><b>AskUserQuestion</b> sheet — {@code "type something"}, {@code "chat about this"}
      *       (the free-text affordance rows, mirroring the Node pane-parser's
      *       {@code PENDING_QUESTION_CHROME.affordance} without depending on it);</li>
@@ -117,16 +127,14 @@ public class InputInjectionService {
      *       to code"} (mirrors {@code PLAN_APPROVAL_CHROME.marker}).</li>
      * </ul>
      *
-     * <p><b>Boot</b> is handled WITHOUT a marker here: during true boot the composer footer is not
-     * yet drawn, so the {@link #COMPOSER_FOOTER_MARKERS} positive already fails and the gate keeps
-     * polling. <b>QA must verify against the real 2.1.337 boot/trust/login/onboarding/question
-     * captures</b> (AC6/AC12) that (a) none of these fragments appears on the genuine composer-ready
-     * screen — notably the welcome/tips banner is deliberately NOT a marker, since it also renders
-     * when the composer is ready — and (b) if the bypass footer turns out to render during boot on
-     * the pinned build, add the boot screen's own stable marker here.
+     * <p>Because the footer-absence check is the real rejecter, the login/onboarding fragments above
+     * being approximate does not affect correctness; they are documentation of intent plus a second
+     * line of defense. Boot is likewise rejected by footer-absence (the composer footer is not yet
+     * drawn); the welcome/tips banner is deliberately NOT a marker, since it also renders when the
+     * composer is genuinely ready.
      */
     public static final List<String> BLOCKING_OVERLAY_MARKERS = List.of(
-            "do you trust the files",
+            "quick safety check",
             "select login method",
             "claude account with subscription",
             "paste code here",
@@ -632,10 +640,12 @@ public class InputInjectionService {
      * whitespace-flattened, case-folded capture (so an 80-column wrap cannot hide a marker — AC2);
      * it is NOT a structural TUI parse, so it stays off the Node pane-parser's pin surface.
      *
-     * <p>The NOT-overlay half is load-bearing (AC3): spawned sessions always run
-     * {@code --dangerously-skip-permissions}, so the bypass footer persists under the
-     * boot/trust/login/onboarding/question screens and a footer-only match would wrongly fire TRUE
-     * there. Package-private so QA can drive it directly against real captured fixtures.
+     * <p>AC3 (never fire on boot/trust/login/onboarding/question) is satisfied primarily by the
+     * footer-presence half: QA verified on the real 2.1.337/2.1.169 captures that each such overlay
+     * REPLACES the composer footer, so footer-absence already rejects them. The NOT-overlay half is
+     * defense-in-depth against a future build where a footer might co-render with an overlay (see
+     * {@link #BLOCKING_OVERLAY_MARKERS}). Package-private so QA can drive it directly against real
+     * captured fixtures.
      */
     static boolean promptReady(String paneText) {
         boolean footerPresent = COMPOSER_FOOTER_MARKERS.stream().anyMatch(m -> paneContains(paneText, m));
