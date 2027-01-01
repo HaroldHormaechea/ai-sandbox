@@ -12,7 +12,13 @@
 # A no-capability session is behaviourally equivalent to the old Alpine session:
 # same tools (Node + Claude Code + git/tmux/gh/ssh + ripgrep + gitleaks + rtk),
 # same non-root `claude` user at uid/gid 1000, same arbitrary-uid (group-0) recipe.
-ARG BASE_IMAGE=node:20-bookworm-slim
+# UC-102 (verification addendum) — base pinned to node:22-bookworm-slim. The old
+# node:20-bookworm-slim (npm 10.8.2) FROZE `npm install -g @anthropic-ai/claude-code`
+# every time *inside `docker build`* (see the measurements in the npm-install comment
+# below); node:22-bookworm-slim (npm 10.9.9) installs it in ~4 s, and Claude Code
+# 2.1.337 declares `node >=22` anyway. Still a single glibc/Debian (bookworm) base
+# (UC-27) — only the Node major moves, so the glibc-toolchain rationale is unchanged.
+ARG BASE_IMAGE=node:22-bookworm-slim
 FROM ${BASE_IMAGE}
 
 ENV LANG=C.UTF-8
@@ -52,14 +58,21 @@ RUN set -eu; \
     # present on the universal glibc base — required to keep the no-capability
     # session behaviourally identical to the old Alpine one (UC-27 AC#11).
     mkdir -p -m 755 /etc/apt/keyrings; \
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    # UC-102 (verification addendum) — stalled-transfer resilience on the network
+    # fetches in this layer (defence-in-depth, same spirit as the npm retry below).
+    # --connect-timeout bounds the handshake; --speed-limit/--speed-time abort a
+    # stalled transfer (< 1 KB/s sustained for 30 s) instead of sitting on a dead
+    # socket; --retry re-pulls on a transient failure.
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 30 \
+      https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
     chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
       > /etc/apt/sources.list.d/github-cli.list; \
     apt-get update -qq; \
     apt-get install -y --no-install-recommends \
-      git ripgrep bash tmux gh openssh-client unzip \
+      git ripgrep bash tmux gh openssh-client unzip procps \
       uidmap slirp4netns fuse-overlayfs dbus-user-session iproute2 iptables; \
     # UC-27 — rootless-Docker prerequisites for the `dind` capability. The
     # Alpine base provided these via apk (shadow-uidmap / slirp4netns /
@@ -77,6 +90,12 @@ RUN set -eu; \
     #                       NAT chain at "Loading containers"; without it the daemon
     #                       dies with `iptables not found`). iptables-nft on Debian 12.
     # Dormant unless the `dind` capability is enabled; harmless otherwise.
+    #   procps            → `ps` / `pgrep` (UC-102 AC8). Without it the image has no
+    #                       process tooling, so project-builder's legacy bypass check
+    #                       `ps aux | grep -q "[c]laude.*dangerously-skip-permissions"`
+    #                       could never answer ON. Must work under the container's
+    #                       arbitrary host uid (997:0) and /proc view — verified live in
+    #                       the AC12 real container.
     # node:*-bookworm-slim ships Node + npm preinstalled; only install via apt
     # when the base did not (defensive — keeps a plain debian base working).
     if ! command -v node >/dev/null 2>&1; then \
@@ -94,9 +113,49 @@ RUN set -eu; \
     if getent passwd node >/dev/null 2>&1; then userdel node; fi; \
     if getent group node >/dev/null 2>&1; then groupdel node 2>/dev/null || true; fi; \
     useradd -u 1000 -m -d /home/claude -s /bin/bash claude; \
-    npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}; \
-    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz" \
-       | tar -xz -C /usr/local/bin gitleaks; \
+    # UC-102 (verification addendum) — SECOND line of defence; the primary fix is the
+    # node:22 base (ARG BASE_IMAGE above). Measured on the live server with minimal
+    # builds (FROM <image>; RUN npm install -g @anthropic-ai/claude-code@2.1.337):
+    #   • node:20-bookworm-slim (npm 10.8.2) inside `docker build` FROZE every run — it
+    #     fetched the ~1 MB package metadata and never started the ~200 MB download, and
+    #     npm ignored SIGTERM (needed the -k SIGKILL). Retrying froze again at the SAME
+    #     point, so retry alone does NOT fix it.
+    #   • the same command via `docker run` on the same image worked normally (4–31 s).
+    #   • node:22-bookworm-slim (npm 10.9.9) inside `docker build` succeeded in ~4 s (2/2).
+    #   Ruled out (did NOT help on node:20): UV_USE_IO_URING=0, and `--network=host`.
+    #   The exact Node 20 / npm 10.8.2 defect is NOT identified — do not assume a cause.
+    # The timeout+retry remains as a guard against any residual transient stall: a hard
+    # per-attempt `timeout -k` (SIGKILL after the grace, since the frozen npm ignored
+    # SIGTERM), `npm cache clean` between attempts so a half-finished download can't poison
+    # the next try, and a hard build failure when every attempt fails (`set -eu` + explicit
+    # `exit 1`). Attempt count / per-attempt timeout are overridable (the
+    # uc102-npm-install-retry-unit.sh shell test drives them small) but default to 4 × 120 s
+    # — worst case ~4×130 s + pauses, comfortably under the server's 1800 s build cap.
+    npm_attempts="${NPM_INSTALL_ATTEMPTS:-4}"; \
+    npm_timeout="${NPM_INSTALL_TIMEOUT:-120s}"; \
+    npm_kill="${NPM_INSTALL_KILL:-10s}"; \
+    npm_i=1; \
+    while :; do \
+      if timeout -k "$npm_kill" "$npm_timeout" \
+           npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}; then break; fi; \
+      if [ "$npm_i" -ge "$npm_attempts" ]; then \
+        echo "npm install: all $npm_attempts attempt(s) failed/timed out" >&2; exit 1; \
+      fi; \
+      echo "npm install attempt $npm_i failed/timed out; cleaning cache and retrying" >&2; \
+      npm cache clean --force >/dev/null 2>&1 || true; \
+      npm_i=$((npm_i + 1)); \
+      sleep "${NPM_INSTALL_PAUSE:-5}"; \
+    done; \
+    # UC-102 (verification addendum) — the RUN shell is /bin/sh (dash), which has no
+    # `set -o pipefail`, so the old `curl ... | tar` HID a curl failure behind tar's exit
+    # status. Download to a temp file first (curl's `-f` failure surfaces directly under
+    # `set -eu`), then extract — plus the same stall/retry limits as above.
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 30 \
+      "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz" \
+      -o /tmp/gitleaks.tar.gz; \
+    tar -xz -C /usr/local/bin -f /tmp/gitleaks.tar.gz gitleaks; \
+    rm -f /tmp/gitleaks.tar.gz; \
     chmod +x /usr/local/bin/gitleaks; \
     ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts; \
     mkdir -p /workspace /home/claude/.claude/skills; \
@@ -169,7 +228,7 @@ RUN chgrp -R 0 /opt/ai-sandbox && chmod -R g=u /opt/ai-sandbox
 #                        helper. Always shipped (no capability gate): the host
 #                        server `docker compose exec`s it to stream the live
 #                        session's transcript JSONL to the Android structured
-#                        view. Node script — the node:20 base guarantees `node`.
+#                        view. Node script — the node:22 base guarantees `node`.
 COPY container-bin/aisandbox-emulator /usr/local/bin/aisandbox-emulator
 COPY container-bin/aisandbox-java /usr/local/bin/aisandbox-java
 COPY container-bin/aisandbox-android /usr/local/bin/aisandbox-android

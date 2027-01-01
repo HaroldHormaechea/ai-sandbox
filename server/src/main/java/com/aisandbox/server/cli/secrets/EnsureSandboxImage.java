@@ -3,6 +3,7 @@ package com.aisandbox.server.cli.secrets;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 
 /**
@@ -148,9 +149,30 @@ public final class EnsureSandboxImage {
     private final ProcessRunner runner;
     private final ConsoleIO io;
 
+    /**
+     * UC-103 — the shared cross-process build lock path. Overridable in tests
+     * via {@link #setLockPath(Path)}; production always uses
+     * {@link ImageBuildLock#DEFAULT_LOCK_PATH} so the CLI and the server lock the
+     * very same file.
+     */
+    private Path lockPath = ImageBuildLock.DEFAULT_LOCK_PATH;
+
+    /**
+     * UC-103 — bounded wait for the shared build lock. The CLI expresses explicit
+     * operator/onboarding intent, so it waits (rather than skips) for an
+     * in-progress build to finish; the wait matches the server's 30-minute build
+     * bound.
+     */
+    private static final Duration BUILD_LOCK_TIMEOUT = Duration.ofMinutes(30);
+
     public EnsureSandboxImage(ProcessRunner runner, ConsoleIO io) {
         this.runner = runner;
         this.io = io;
+    }
+
+    /** Package-private test seam — override the shared build-lock path. */
+    void setLockPath(Path lockPath) {
+        this.lockPath = lockPath;
     }
 
     /**
@@ -210,13 +232,23 @@ public final class EnsureSandboxImage {
         }
         io.println("");
         io.println("  " + banner);
-        int rc = runner.runInheritIO(buildArgv(composeFile, hostDir, version));
-        if (rc != 0) {
-            throw new IOException("docker compose build " + COMPOSE_SERVICE + " failed (exit=" + rc + ")");
-        }
-        if (!imagePresent()) {
-            throw new IOException("docker compose build " + COMPOSE_SERVICE + " reported success but " + IMAGE_TAG
-                    + " is still not present");
+        // UC-103 — AC5: hold the shared cross-process lock across the build so
+        // the CLI never double-builds with the server's background stale rebuild
+        // or its cold warm build. Non-fatal by contract: a DEGRADED lock (e.g. an
+        // ad-hoc run outside the packaged state layout) still builds, so every
+        // build path that works today keeps working.
+        try (ImageBuildLock.Handle handle = ImageBuildLock.acquire(lockPath, BUILD_LOCK_TIMEOUT)) {
+            if (handle.contended()) {
+                io.println("  (another image build is in progress; proceeding after the wait elapsed)");
+            }
+            int rc = runner.runInheritIO(buildArgv(composeFile, hostDir, version));
+            if (rc != 0) {
+                throw new IOException("docker compose build " + COMPOSE_SERVICE + " failed (exit=" + rc + ")");
+            }
+            if (!imagePresent()) {
+                throw new IOException("docker compose build " + COMPOSE_SERVICE + " reported success but " + IMAGE_TAG
+                        + " is still not present");
+            }
         }
     }
 

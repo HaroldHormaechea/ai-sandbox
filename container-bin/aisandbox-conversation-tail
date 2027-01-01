@@ -9,7 +9,7 @@
  *
  * Why Node and not bash: the job is robust multi-file tailing with complete-line
  * integrity, restart re-baselining, and a changing subagent-file glob. The image
- * base is node:20-bookworm-slim, so `node` is always present; doing this in bash
+ * base is node:22-bookworm-slim, so `node` is always present; doing this in bash
  * would be fragile (partial-line reads, offset tracking). The tool reads only —
  * it never writes the transcript and never executes anything but read-only tmux
  * queries.

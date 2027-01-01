@@ -769,100 +769,91 @@ class DebPostinstContractTest {
                 .containsPattern("\\$\\{DEBIAN_FRONTEND:-\\}\"\\s*=\\s*\"noninteractive\"[^\\n]*\\n\\s*HAVE_TTY=0");
     }
 
-    // ── UC-38 — versioned session-image rebuild on upgrade (AC7 / AC8) ──
+    // ── UC-103 — session-image recovery DECOUPLED from postinst (AC8/AC10) ──
     //
     // The shell glue lives in the postinst (not in Java), so it is pinned
     // here as a packaging contract — same string-parse approach the rest of
     // this class uses, plus a `sh -n` syntax gate.
+    //
+    // UC-103 supersedes the UC-38 synchronous upgrade rebuild: the former inline
+    // `timeout 1800 aisandboxctl onboard --rebuild-image-if-stale` block could
+    // exceed the updater unit's TimeoutStartSec and get SIGKILLed mid-build,
+    // leaving the package `install ok half-configured`. It is removed — image
+    // recovery now happens in the running server's BACKGROUND rebuild — so these
+    // tests pin the DECOUPLING (the inline rebuild is gone) rather than its
+    // presence. The four UC-38 inline-rebuild tests were reconciled accordingly.
 
     /**
-     * UC-38 AC7 — the synchronous upgrade rebuild is gated on BOTH
-     * {@code IS_UPGRADE=1} AND {@code command -v docker}. A fresh install
-     * ({@code IS_UPGRADE=0}, AC9) or a Docker-less host therefore never runs
-     * it. The captured {@code IS_UPGRADE} flag (set from {@code $2} on
-     * configure) is the upgrade discriminator.
+     * UC-103 AC8/AC10 — the inline, blocking upgrade rebuild is GONE. Postinst
+     * must no longer invoke {@code onboard --rebuild-image-if-stale}, nor wrap
+     * any build in {@code timeout 1800}. A slow/hung rebuild can therefore never
+     * again leave the package {@code half-configured} (AC8) or block {@code
+     * dpkg --configure -a} / reinstall convergence (AC10); recovery is deferred
+     * entirely to the running server's background rebuild (AC9). Asserted over
+     * CODE (comments stripped) because the postinst documents the removed
+     * mechanism in comments on purpose.
      */
     @Test
-    void postinst_upgrade_rebuild_is_gated_on_is_upgrade_and_docker_presence() throws IOException {
+    void postinst_no_longer_runs_the_inline_synchronous_rebuild() throws IOException {
         String code = stripCommentLines(postinst());
 
         assertThat(code)
-                .as("UC-38 AC7/AC9 — the upgrade-rebuild block MUST be gated on IS_UPGRADE=1 AND `command -v docker`")
-                .contains("if [ \"$IS_UPGRADE\" = \"1\" ] && command -v docker >/dev/null 2>&1; then");
+                .as("UC-103 AC8 — the blocking inline `onboard --rebuild-image-if-stale` build MUST be removed")
+                .doesNotContain("onboard --rebuild-image-if-stale");
+        assertThat(code)
+                .as("UC-103 AC8 — no `timeout 1800 …` wrapper may gate postinst on a slow image build any more")
+                .doesNotContain("timeout 1800");
+        assertThat(code)
+                .as("UC-103 AC8/AC9 — the old IS_UPGRADE + docker-presence rebuild gate MUST be gone")
+                .doesNotContain("command -v docker >/dev/null 2>&1; then");
     }
 
     /**
-     * UC-38 AC7 — the upgrade rebuild drives the hidden, staleness-gated
-     * {@code onboard --rebuild-image-if-stale} entry point (NOT the explicit
-     * {@code --rebuild-image} force flag) so a CURRENT image is a no-op and
-     * only a stale/absent one rebuilds.
+     * UC-103 A1 + fix 3 — packaging pre-creates the shared {@link
+     * com.aisandbox.server.cli.secrets.ImageBuildLock#DEFAULT_LOCK_PATH} lock file
+     * owned by the service user with mode {@code 0666}, so BOTH the root CLI and
+     * the unprivileged server can open it for writing (AC5/A1). The pre-create is
+     * SYMLINK-SAFE (fix 3): because {@code [ ! -e … ]} is TRUE for a dangling
+     * symlink, the path is first tested with {@code [ -L … ]} (which never
+     * follows) and any symlink is refused, so a symlink planted in the
+     * service-user-owned state dir can never trick root's {@code install} into
+     * writing through to an arbitrary target. It still only creates when the real
+     * file is absent, so a live lock's inode is not swapped on reinstall.
      */
     @Test
-    void postinst_upgrade_rebuild_invokes_onboard_rebuild_image_if_stale() throws IOException {
+    void postinst_precreates_the_shared_image_build_lock_world_writable() throws IOException {
         String code = stripCommentLines(postinst());
 
         assertThat(code)
-                .as("UC-38 AC7 — the upgrade path MUST invoke `aisandboxctl onboard --rebuild-image-if-stale`")
-                .contains("/usr/bin/aisandboxctl onboard --rebuild-image-if-stale");
-    }
-
-    /**
-     * UC-38 AC8 — the synchronous rebuild MUST be bounded by {@code timeout}
-     * and fully guarded so it can never fail or wedge {@code dpkg}/{@code apt}:
-     *
-     * <ul>
-     *   <li>the invocation is wrapped in {@code timeout <N> … }, so a hung
-     *       build is killed rather than blocking the install indefinitely;</li>
-     *   <li>it is fed {@code </dev/null} so the child can never block on a
-     *       read; and</li>
-     *   <li>its non-zero outcome lands in an {@code else} arm (a clear deferred
-     *       message), so {@code set -e} never aborts the postinst — the
-     *       install/upgrade still succeeds.</li>
-     * </ul>
-     */
-    @Test
-    void postinst_upgrade_rebuild_is_timeout_bounded_and_guarded() throws IOException {
-        String code = stripCommentLines(postinst());
-
-        // timeout-bounded, fed from /dev/null, inside an `if` (exit code consumed
-        // ⇒ set -e never trips), with a deferred `else` arm.
-        assertThat(code)
-                .as("UC-38 AC8 — the upgrade rebuild MUST be `timeout`-bounded and fed </dev/null")
+                .as("UC-103 A1 — postinst MUST pre-create /var/lib/ai-sandbox-server/image-build.lock mode 0666")
                 .containsPattern(
-                        "if\\s+timeout\\s+\\d+\\s+/usr/bin/aisandboxctl onboard --rebuild-image-if-stale\\s*</dev/null;\\s*then");
+                        "install\\s+-m\\s+0666\\s+-o\\s+ai-sandbox-server\\s+-g\\s+ai-sandbox-server\\s+/dev/null\\s+/var/lib/ai-sandbox-server/image-build\\.lock");
         assertThat(code)
-                .as(
-                        "UC-38 AC8 — a failed/timed-out rebuild MUST fall into an `else` defer arm (never abort the install)")
-                .containsPattern("(?s)onboard --rebuild-image-if-stale[^\\n]*\\n\\s*:\\s*\\n\\s*else");
-        // The deferred message points the operator at the explicit re-run flag.
+                .as("fix 3 — the lock pre-create MUST refuse to write through a symlink ([ -L … ] guard, since "
+                        + "[ ! -e … ] is true for a dangling symlink)")
+                .containsPattern("\\[\\s+-L\\s+/var/lib/ai-sandbox-server/image-build\\.lock\\s+\\]");
         assertThat(code)
-                .as("UC-38 AC8 — the defer message MUST point at `onboard --rebuild-image`")
-                .containsPattern("sudo aisandboxctl onboard --rebuild-image\\b");
+                .as("UC-103 A1 — the lock pre-create MUST still be guarded so a live lock's inode is not swapped")
+                .contains("[ ! -e /var/lib/ai-sandbox-server/image-build.lock ]");
     }
 
     /**
-     * UC-38 AC8 — defence-in-depth: the rebuild block runs BEFORE the
-     * UC-17/UC-19 onboarding block, so a freshly-current image makes the
-     * later lazy build a no-op (no double build), and the file still ends
-     * with the unconditional {@code exit 0} (the install never fails).
+     * UC-17/UC-19 + UC-103 — the main onboarding block still runs and the file
+     * still ends with the unconditional {@code exit 0}. With the inline rebuild
+     * removed, postinst completes in seconds and always reaches {@code
+     * configured} (AC8). (Rewritten from the former UC-38 "rebuild precedes
+     * onboarding" ordering test, which no longer applies.)
      */
     @Test
-    void postinst_upgrade_rebuild_precedes_onboarding_and_file_still_ends_exit_zero() throws IOException {
+    void postinst_onboarding_block_present_and_file_ends_exit_zero() throws IOException {
         String text = postinst();
         String code = stripCommentLines(text);
 
-        int rebuildIdx = code.indexOf("onboard --rebuild-image-if-stale");
-        int onboardIdx = code.indexOf("/usr/bin/aisandboxctl onboard \"$@\"");
-        assertThat(rebuildIdx).as("UC-38 — the rebuild block must be present").isGreaterThanOrEqualTo(0);
-        assertThat(onboardIdx)
-                .as("UC-17 — the main onboarding invocation must be present")
-                .isGreaterThanOrEqualTo(0);
-        assertThat(rebuildIdx)
-                .as("UC-38 — the upgrade rebuild MUST run BEFORE the onboarding block (avoid a double build)")
-                .isLessThan(onboardIdx);
-
+        assertThat(code)
+                .as("UC-17 — the main onboarding invocation MUST still be present")
+                .contains("/usr/bin/aisandboxctl onboard \"$@\"");
         assertThat(text)
-                .as("UC-38 AC8 — the postinst MUST still end with an unconditional `exit 0`")
+                .as("UC-103 AC8 — the postinst MUST still end with an unconditional `exit 0`")
                 .containsPattern("(?m)^exit 0\\s*$");
     }
 

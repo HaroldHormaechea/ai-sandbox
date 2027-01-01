@@ -361,7 +361,7 @@ public class ConversationFacade implements McpLoginInitiator, SpawnPromptInjecto
      * ({@code ok} / {@code prompt-not-ready} / {@code type-not-confirmed}).
      */
     @Override
-    public void inject(int n, String text) throws IOException {
+    public SpawnPromptInjector.InjectOutcome inject(int n, String text) throws IOException {
         InputInjectionService.SpawnInjectOutcome outcome = injection.injectSpawnPrompt(n, InjectTarget.main(), text);
         String result =
                 switch (outcome) {
@@ -370,6 +370,13 @@ public class ConversationFacade implements McpLoginInitiator, SpawnPromptInjecto
                     case TYPE_NOT_CONFIRMED -> "type-not-confirmed";
                 };
         audit.logEvent(AuditAction.CONVERSATION_INPUT, result, "n", n, "targetId", "main", "actor", "server");
+        // Map the stream-domain outcome onto the sessions-domain port enum (UC-102) so the caller
+        // (SessionFacade) audits SESSION_WORKSPACE_INJECT truthfully — keeps stream → sessions acyclic.
+        return switch (outcome) {
+            case SUBMITTED -> SpawnPromptInjector.InjectOutcome.SUBMITTED;
+            case PROMPT_NOT_READY -> SpawnPromptInjector.InjectOutcome.PROMPT_NOT_READY;
+            case TYPE_NOT_CONFIRMED -> SpawnPromptInjector.InjectOutcome.TYPE_NOT_CONFIRMED;
+        };
     }
 
     /** AC11 — translate a structured answer into the session's selection keystrokes. */

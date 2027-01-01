@@ -904,11 +904,14 @@ class InputInjectionServiceTest {
     /**
      * The gate uses {@code capture-pane} on the SAME argv-only executor surface as {@code
      * send-keys} — pure argv, no shell — so the probe can never smuggle a second command. Also
-     * pins that the ready-marker constant is the one the gate matches.
+     * pins that the gate is driven by the UC-102 readiness PREDICATE: the fake pane shows ONLY the
+     * default footer hint (no overlay) and the gate passes → type → Enter, proving the predicate
+     * (not a bare single-marker match) is what the production gate polls.
      */
     @Test
-    void spawn_inject_capture_pane_is_argv_only_and_uses_the_pinned_ready_marker() throws Exception {
-        StringBuilder pane = new StringBuilder("boot\n" + InputInjectionService.PROMPT_READY_MARKER);
+    void spawn_inject_capture_pane_is_argv_only_and_is_driven_by_the_ready_predicate() throws Exception {
+        // A genuine composer-ready pane for the predicate: a composer footer present, no overlay.
+        StringBuilder pane = new StringBuilder("boot\n  ? " + InputInjectionService.PROMPT_READY_MARKER);
         when(exec.run(any(), any(), any(Duration.class))).thenAnswer(inv -> {
             List<String> argv = inv.getArgument(0);
             if (isCapturePane(argv)) {
@@ -920,14 +923,219 @@ class InputInjectionServiceTest {
             return new ProcessExecutor.Result(0, "", "");
         });
 
-        svc.injectSpawnPrompt(9, InjectTarget.main(), SPAWN_TEXT);
+        SpawnInjectOutcome outcome = svc.injectSpawnPrompt(9, InjectTarget.main(), SPAWN_TEXT);
 
+        assertThat(outcome).isEqualTo(SpawnInjectOutcome.SUBMITTED);
         List<List<String>> calls = allArgvsInOrder();
         List<String> gate = calls.get(firstIndex(calls, InputInjectionServiceTest::isCapturePane));
         // argv-only capture-pane: no shell wrapper, targets the resolved spec.
         assertThat(gate).containsSubsequence("capture-pane", "-p", "-t", "main");
         assertThat(gate).doesNotContain("bash", "sh", "-c", ";", "&&");
-        // The marker the production gate polls for is the pinned footer hint.
-        assertThat(InputInjectionService.PROMPT_READY_MARKER).isEqualTo("for shortcuts");
+        // UC-102 — the predicate's footer markers are the default hint AND the bypass footer;
+        // the single PROMPT_READY_MARKER is now only ONE of the two composer-footer affordances.
+        assertThat(InputInjectionService.COMPOSER_FOOTER_MARKERS)
+                .containsExactlyInAnyOrder(
+                        InputInjectionService.PROMPT_READY_MARKER, InputInjectionService.BYPASS_FOOTER_MARKER);
+        assertThat(InputInjectionService.BYPASS_FOOTER_MARKER).isEqualTo("bypass permissions on");
+    }
+
+    // ───────────────── UC-102 (Bug 1) — readiness PREDICATE against REAL captured panes ─────────────────
+
+    /**
+     * The repo root holds {@code fixtures/pane-signal/}; the test JVM cwd is {@code server/}, so the
+     * repo root is its parent (mirrors {@code SandboxDockerfileContractTest}).
+     */
+    private static final java.nio.file.Path PANE_FIXTURES =
+            java.nio.file.Path.of(System.getProperty("user.dir")).getParent().resolve("fixtures/pane-signal");
+
+    private static String pane(String fixtureName) throws IOException {
+        java.nio.file.Path p = PANE_FIXTURES.resolve(fixtureName);
+        assertThat(java.nio.file.Files.isRegularFile(p))
+                .as("pane-signal fixture must exist (real capture, no fabrication): %s", p)
+                .isTrue();
+        return java.nio.file.Files.readString(p);
+    }
+
+    /**
+     * Test-local mirror of the production {@code InputInjectionService.paneContains} (which is
+     * private): whitespace-flattened, case-folded substring-presence. Used only to assert raw pane
+     * CONTENT in the developer-flagged verification tests, without widening production visibility.
+     */
+    private static boolean flatContains(String paneText, String needle) {
+        String flatPane = paneText.replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        String flatNeedle = needle.replaceAll("\\s+", " ")
+                .toLowerCase(java.util.Locale.ROOT)
+                .trim();
+        return flatPane.contains(flatNeedle);
+    }
+
+    /** Real composer-ready captures (footer present, no overlay) — {@code promptReady} MUST be TRUE. */
+    private static final String[] READY_FIXTURES = {
+        // PINNED 2.1.337 (temp-installed binary capture): bypass, default, width-80 footers.
+        "footer-bypass.2.1.337.pane.txt",
+        "footer-default.2.1.337.pane.txt",
+        "footer-wrapped-80col.2.1.337.pane.txt",
+        // 2.1.169 (host binary — still on live containers).
+        "footer-bypass.2.1.169.pane.txt",
+        "footer-default.2.1.169.pane.txt",
+        "footer-wrapped-80col.2.1.169.pane.txt",
+    };
+
+    /** Real pre-composer / blocking-overlay captures — {@code promptReady} MUST be FALSE (AC3). */
+    private static final String[] NOT_READY_FIXTURES = {
+        // PINNED 2.1.337: boot + trust/login/onboarding (temp-install capture) + the repo's
+        // real question/plan-approval overlays (from the origin/main pin bump).
+        "boot.2.1.337.pane.txt",
+        "trust.2.1.337.pane.txt",
+        "login.2.1.337.pane.txt",
+        "onboarding.2.1.337.pane.txt",
+        "single-question.2.1.337.pane.txt",
+        "multi-question.2.1.337.pane.txt",
+        "exitplanmode.2.1.337.pane.txt",
+        "exitplanmode-wrapped-80col.2.1.337.pane.txt",
+        // 2.1.169 host captures — including a bypass-ON question sheet.
+        "boot.2.1.169.pane.txt",
+        "trust.2.1.169.pane.txt",
+        "login.2.1.169.pane.txt",
+        "onboarding.2.1.169.pane.txt",
+        "question-bypass.2.1.169.pane.txt",
+    };
+
+    /** Real composer-ready footer captures (both versions) — used by the overlay-marker checks. */
+    private static final String[] COMPOSER_READY_FIXTURES = {
+        "footer-bypass.2.1.337.pane.txt",
+        "footer-default.2.1.337.pane.txt",
+        "footer-bypass.2.1.169.pane.txt",
+        "footer-default.2.1.169.pane.txt",
+    };
+
+    /**
+     * AC2/AC3/AC6 — the readiness predicate against REAL captured pane text, for BOTH the pinned
+     * {@code 2.1.337} and the still-deployed {@code 2.1.169}. POSITIVES (a genuine composer is
+     * ready): the bypass-permissions footer, the default footer, and the footer at a forced width-80
+     * pane → {@code promptReady} TRUE. NEGATIVES (still booting, or a trust/login/onboarding/question/
+     * plan-approval overlay) → FALSE. All AC3 negatives that reach a running composer (the bypass-ON
+     * question sheet) were captured under {@code --dangerously-skip-permissions}. See
+     * {@code fixtures/pane-signal/README.md}.
+     */
+    @Test
+    void ready_predicate_accepts_real_footers_and_rejects_real_overlays() throws Exception {
+        for (String pos : READY_FIXTURES) {
+            assertThat(InputInjectionService.promptReady(pane(pos)))
+                    .as("real composer footer → ready (AC2): %s", pos)
+                    .isTrue();
+        }
+        for (String neg : NOT_READY_FIXTURES) {
+            assertThat(InputInjectionService.promptReady(pane(neg)))
+                    .as("real boot/overlay screen must NOT be treated as ready (AC3): %s", neg)
+                    .isFalse();
+        }
+    }
+
+    /**
+     * AC2 (wrap tolerance, deterministic) — a future build can wrap the bypass footer across a hard
+     * line break on a narrow pane. The real width-80 capture does not split the {@code "bypass
+     * permissions on"} token itself (the footer is short), so wrap-robustness is locked here with a
+     * SYNTHETIC worst case: a newline inserted INSIDE the marker. The whitespace-flatten in
+     * {@code paneContains} must still recognise it (matching the repo's synthetic-wrap approach for
+     * the {@code ExitPlanMode} marker).
+     */
+    @Test
+    void ready_predicate_tolerates_a_hard_wrap_inside_the_bypass_footer_marker() {
+        String wrapped = "⏵⏵ bypass\npermissions\non (shift+tab to cycle) · ← for agents";
+        assertThat(InputInjectionService.promptReady(wrapped))
+                .as("a hard-wrapped bypass footer must still read as ready after whitespace-flatten")
+                .isTrue();
+    }
+
+    /**
+     * Developer-flagged verification (a): NONE of the {@code BLOCKING_OVERLAY_MARKERS} fragments may
+     * appear on a GENUINE composer-ready screen — otherwise the load-bearing overlay guard would
+     * wrongly reject a ready composer. Asserted against the real footer captures.
+     */
+    @Test
+    void no_overlay_marker_appears_on_a_genuine_composer_ready_pane() throws Exception {
+        for (String ready : COMPOSER_READY_FIXTURES) {
+            String text = pane(ready);
+            for (String overlay : InputInjectionService.BLOCKING_OVERLAY_MARKERS) {
+                assertThat(flatContains(text, overlay))
+                        .as("overlay marker %s must NOT appear on the genuine composer screen %s", overlay, ready)
+                        .isFalse();
+            }
+        }
+    }
+
+    /**
+     * Developer-flagged verification (b): the boot screen is rejected by FOOTER-ABSENCE alone — the
+     * real boot capture shows neither composer footer, so no dedicated boot marker is required (for
+     * this version). If a future pinned build renders the bypass footer during boot, this test turns
+     * RED and a boot marker must be added to {@code BLOCKING_OVERLAY_MARKERS}.
+     */
+    @Test
+    void boot_screen_carries_no_composer_footer_so_it_is_rejected_by_absence() throws Exception {
+        for (String bootFixture : new String[] {"boot.2.1.337.pane.txt", "boot.2.1.169.pane.txt"}) {
+            String boot = pane(bootFixture);
+            for (String footer : InputInjectionService.COMPOSER_FOOTER_MARKERS) {
+                assertThat(flatContains(boot, footer))
+                        .as("the real boot capture %s must NOT contain composer footer %s", bootFixture, footer)
+                        .isFalse();
+            }
+            assertThat(InputInjectionService.promptReady(boot)).isFalse();
+        }
+    }
+
+    /**
+     * QA finding (corrected in production by the developer): the trust-folder overlay marker is
+     * {@code "quick safety check"} — the stable fragment of the REAL trust wording on BOTH the
+     * pinned 2.1.337 and 2.1.169 ("Quick safety check: Is this a project you created or one you
+     * trust?"). The earlier {@code "do you trust the files"} guess matched neither real capture.
+     *
+     * <p>This pins the corrected marker as a first-class, actively-firing overlay guard:
+     * <ul>
+     *   <li>it is present in {@link InputInjectionService#BLOCKING_OVERLAY_MARKERS} (and the dead
+     *       guess is gone);</li>
+     *   <li>it matches both real trust captures on the flattened/folded text;</li>
+     *   <li>it does NOT appear on any composer-ready footer pane (no false positive);</li>
+     *   <li><b>defense-in-depth</b>: the guard now ACTIVELY rejects a trust screen even if a footer
+     *       were present — proven by splicing a real bypass footer onto the real trust capture and
+     *       asserting {@code promptReady} is still FALSE (the overlay-marker half, not just
+     *       footer-absence, does the rejecting).</li>
+     * </ul>
+     */
+    @Test
+    void trust_overlay_marker_is_the_corrected_quick_safety_check_fragment() throws Exception {
+        // The corrected marker is declared; the dead guess is gone.
+        assertThat(InputInjectionService.BLOCKING_OVERLAY_MARKERS)
+                .as("corrected trust marker present")
+                .contains("quick safety check");
+        assertThat(InputInjectionService.BLOCKING_OVERLAY_MARKERS)
+                .as("the dead 'do you trust the files' guess is removed")
+                .doesNotContain("do you trust the files");
+
+        String bypassFooter = pane("footer-bypass.2.1.337.pane.txt");
+        for (String trustFixture : new String[] {"trust.2.1.337.pane.txt", "trust.2.1.169.pane.txt"}) {
+            String trust = pane(trustFixture);
+            // The corrected marker matches the real trust screen …
+            assertThat(flatContains(trust, "quick safety check"))
+                    .as("corrected marker matches the real %s screen", trustFixture)
+                    .isTrue();
+            // … the trust screen is rejected (no footer present → promptReady false) …
+            assertThat(InputInjectionService.promptReady(trust))
+                    .as("trust screen rejected: %s", trustFixture)
+                    .isFalse();
+            // … and defense-in-depth: even WITH a real footer spliced on, the overlay-marker guard
+            // rejects it (proving the guard actively fires on the real trust wording, not just
+            // footer-absence).
+            assertThat(InputInjectionService.promptReady(trust + "\n" + bypassFooter))
+                    .as("overlay guard rejects a footer-bearing trust screen: %s", trustFixture)
+                    .isFalse();
+        }
+
+        // No composer-ready footer pane trips the corrected marker.
+        for (String ready : COMPOSER_READY_FIXTURES) {
+            assertThat(flatContains(pane(ready), "quick safety check"))
+                    .as("corrected marker must NOT appear on composer screen %s", ready)
+                    .isFalse();
+        }
     }
 }

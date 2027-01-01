@@ -90,11 +90,15 @@ jobs:
       # UC-55 — the in-container conversation-tail helper carries pure parsing seams
       # (pending-prompt + per-tab --parse-pane recovery) with Node's built-in test
       # runner. These never run under Gradle, so CI must exercise them explicitly.
+      # UC-102 — Node 22 matches the sandbox base image (node:22-bookworm-slim).
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       - name: Helper unit tests (container-bin)
-        run: node --test container-bin
+        # UC-102 — pass an explicit glob, not the bare `container-bin` dir: Node 22's
+        # test runner treats a bare directory arg as a module to load (MODULE_NOT_FOUND)
+        # rather than a dir to scan the way Node 20 did. The glob works on both.
+        run: node --test container-bin/*.test.js
 
   integration:
     runs-on: ubuntu-latest

@@ -393,11 +393,21 @@ public class SessionFacade {
                         AuditAction.SESSION_WORKSPACE_INJECT, "skip", "n", n, "project", projectId, "reason", "stale");
                 return;
             }
-            // AC4/AC5 — the fixed prompt with the folder name substituted, typed
-            // and submitted exactly once (the injector presses Enter).
+            // AC4/AC5 — the fixed prompt with the ABSOLUTE in-container folder path substituted
+            // (the workspace root is bind-mounted at /workspace, so a selected project folder lives
+            // at /workspace/<name>), typed and submitted exactly once (the injector presses Enter).
+            // The audit now records the REAL inject outcome: "ok" ONLY when the message was actually
+            // submitted, else the matching failure outcome (never a false "ok" — AC5).
             String folder = preInject.get().name();
-            injector.inject(n, "We will work in the project " + folder + ".");
-            audit.logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "ok", "n", n, "project", folder);
+            SpawnPromptInjector.InjectOutcome outcome =
+                    injector.inject(n, "We will work in the project /workspace/" + folder + ".");
+            String result =
+                    switch (outcome) {
+                        case SUBMITTED -> "ok";
+                        case PROMPT_NOT_READY -> "prompt-not-ready";
+                        case TYPE_NOT_CONFIRMED -> "type-not-confirmed";
+                    };
+            audit.logEvent(AuditAction.SESSION_WORKSPACE_INJECT, result, "n", n, "project", folder);
         } catch (IOException | RuntimeException e) {
             // Non-fatal: the session is already spawned. Log + audit, never retry
             // or re-inject (AC4 — exactly once), never crash the thread.

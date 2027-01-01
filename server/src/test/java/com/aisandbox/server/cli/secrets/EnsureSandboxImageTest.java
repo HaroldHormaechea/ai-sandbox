@@ -316,4 +316,43 @@ class EnsureSandboxImageTest {
         assertThat(runner.inheritCalls).hasSize(1);
         assertThat(runner.captureCalls).hasSize(2);
     }
+
+    // ── UC-103 — the build participates in the shared cross-process lock ───
+
+    /**
+     * UC-103 AC5 — the CLI build goes THROUGH {@link ImageBuildLock} so it is
+     * mutually exclusive with the server's background stale rebuild and cold
+     * warm build. Pointing the package-private lock seam at a writable temp path
+     * (so the acquire actually succeeds rather than degrading), a successful
+     * build must have materialised the shared lock file — proof the build body
+     * acquired the lock. The docker argv stays byte-identical to the
+     * no-lock era (pinned by {@link
+     * #absent_image_triggers_compose_build_with_build_arg_and_service}).
+     */
+    @Test
+    void build_acquires_the_shared_lock(@TempDir Path tmp) throws Exception {
+        Path installDir = installWithCompose(tmp);
+        Path lock = tmp.resolve("state").resolve("image-build.lock");
+        Files.createDirectories(lock.getParent()); // packaged state dir present ⇒ lock is live, not degraded
+
+        FakeProcessRunner runner = new FakeProcessRunner();
+        runner.captureResponse = argv -> {
+            if (isClassifyInspect(argv)) {
+                return new ProcessRunner.Result(125, "Error: no such image"); // ABSENT
+            }
+            return new ProcessRunner.Result(0, ""); // post-build present probe OK
+        };
+        runner.inheritResponse = argv -> 0; // build succeeds
+
+        EnsureSandboxImage ensure = new EnsureSandboxImage(runner, new FakeConsoleIO());
+        ensure.setLockPath(lock);
+        ensure.run(installDir, VERSION);
+
+        // The build ran …
+        assertThat(runner.inheritCalls).hasSize(1);
+        // … and it went through the lock: the shared lock file now exists.
+        assertThat(Files.exists(lock))
+                .as("UC-103 — the CLI build must acquire the shared ImageBuildLock (lock file materialised)")
+                .isTrue();
+    }
 }

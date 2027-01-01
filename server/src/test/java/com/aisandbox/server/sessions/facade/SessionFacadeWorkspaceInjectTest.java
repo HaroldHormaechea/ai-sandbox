@@ -10,6 +10,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.aisandbox.server.audit.AuditAction;
 import com.aisandbox.server.audit.AuditLogger;
 import com.aisandbox.server.config.ServerProperties;
 import com.aisandbox.server.sessions.SpawnPromptInjector;
@@ -72,7 +73,8 @@ class SessionFacadeWorkspaceInjectTest {
             SessionFacade facade,
             WorkspaceProjectFacade projects,
             SessionReadinessService readiness,
-            SpawnPromptInjector injector) {}
+            SpawnPromptInjector injector,
+            AuditLogger audit) {}
 
     private static Rig rig(boolean wireUc98) throws Exception {
         SessionRegistryService registry = mock(SessionRegistryService.class);
@@ -101,7 +103,7 @@ class SessionFacadeWorkspaceInjectTest {
             // Run the post-spawn task inline so ordering is deterministic.
             facade.setPostSpawnExecutor(Runnable::run);
         }
-        return new Rig(facade, projects, readiness, injector);
+        return new Rig(facade, projects, readiness, injector, audit);
     }
 
     private static SpawnCommand cmd(String workspaceProject) {
@@ -109,22 +111,74 @@ class SessionFacadeWorkspaceInjectTest {
     }
 
     @Test
-    void valid_selection_injects_the_fixed_prompt_exactly_once_after_readiness() throws Exception {
+    void valid_selection_injects_the_absolute_path_prompt_exactly_once_after_readiness_and_audits_ok()
+            throws Exception {
         Rig r = rig(true);
-        // id "proj-1"; folder/display name "cool-folder" — AC5 proves the prompt
-        // substitutes the folder NAME (not the id).
+        // id "proj-1"; folder/display name "cool-folder" — AC4/AC5 prove the prompt
+        // substitutes the ABSOLUTE in-container path /workspace/<folder> (not the id,
+        // not the bare name).
         WorkspaceProject project = new WorkspaceProject("proj-1", "cool-folder");
         when(r.projects().find("proj-1")).thenReturn(Optional.of(project));
         when(r.readiness().awaitReady(eq(5), any(Duration.class), any(Duration.class)))
                 .thenReturn(true);
+        // UC-102 AC5 — the injector reports the REAL outcome; a genuine submit.
+        when(r.injector().inject(eq(5), any())).thenReturn(SpawnPromptInjector.InjectOutcome.SUBMITTED);
 
         int n = r.facade().spawnSession(cmd("proj-1"));
 
         assertThat(n).isEqualTo(5);
         // AC6 — readiness confirmed before inject.
         verify(r.readiness()).awaitReady(eq(5), any(Duration.class), any(Duration.class));
-        // AC4/AC5 — injected + submitted exactly once with the folder name substituted.
-        verify(r.injector(), times(1)).inject(5, "We will work in the project cool-folder.");
+        // AC4 — injected + submitted exactly once with the ABSOLUTE /workspace/<folder> path.
+        verify(r.injector(), times(1)).inject(5, "We will work in the project /workspace/cool-folder.");
+        // AC5 — a genuine submit audits SESSION_WORKSPACE_INJECT=ok (project field is the bare name).
+        verify(r.audit()).logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "ok", "n", 5, "project", "cool-folder");
+    }
+
+    /**
+     * UC-102 AC5 — the regression that motivated the fix: a gate timeout (prompt never ready inside
+     * the container) returns {@link SpawnPromptInjector.InjectOutcome#PROMPT_NOT_READY}, and the
+     * audit MUST record that failure — never a false {@code ok}. The spawn itself still succeeds.
+     */
+    @Test
+    void gate_not_ready_outcome_audits_prompt_not_ready_never_ok() throws Exception {
+        Rig r = rig(true);
+        WorkspaceProject project = new WorkspaceProject("proj-1", "cool-folder");
+        when(r.projects().find("proj-1")).thenReturn(Optional.of(project));
+        when(r.readiness().awaitReady(eq(5), any(Duration.class), any(Duration.class)))
+                .thenReturn(true);
+        when(r.injector().inject(eq(5), any())).thenReturn(SpawnPromptInjector.InjectOutcome.PROMPT_NOT_READY);
+
+        int n = r.facade().spawnSession(cmd("proj-1"));
+
+        assertThat(n).isEqualTo(5);
+        verify(r.injector(), times(1)).inject(5, "We will work in the project /workspace/cool-folder.");
+        verify(r.audit())
+                .logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "prompt-not-ready", "n", 5, "project", "cool-folder");
+        verify(r.audit(), never())
+                .logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "ok", "n", 5, "project", "cool-folder");
+    }
+
+    /**
+     * UC-102 AC5 — the literal was typed but never echoed back, so it was NOT submitted; the audit
+     * records {@code type-not-confirmed}, not {@code ok}.
+     */
+    @Test
+    void type_not_confirmed_outcome_audits_type_not_confirmed_never_ok() throws Exception {
+        Rig r = rig(true);
+        WorkspaceProject project = new WorkspaceProject("proj-1", "cool-folder");
+        when(r.projects().find("proj-1")).thenReturn(Optional.of(project));
+        when(r.readiness().awaitReady(eq(5), any(Duration.class), any(Duration.class)))
+                .thenReturn(true);
+        when(r.injector().inject(eq(5), any())).thenReturn(SpawnPromptInjector.InjectOutcome.TYPE_NOT_CONFIRMED);
+
+        int n = r.facade().spawnSession(cmd("proj-1"));
+
+        assertThat(n).isEqualTo(5);
+        verify(r.audit())
+                .logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "type-not-confirmed", "n", 5, "project", "cool-folder");
+        verify(r.audit(), never())
+                .logEvent(AuditAction.SESSION_WORKSPACE_INJECT, "ok", "n", 5, "project", "cool-folder");
     }
 
     @Test

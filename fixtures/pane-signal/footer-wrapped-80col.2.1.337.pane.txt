@@ -1,0 +1,50 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · Claude Max
+ ▝▝   ▝▝   /tmp/uc337-auth/proj
+
+  Updated: 63 features, 381 fixes, 146 other changes
+  code.claude.com/docs/en/changelog for details
+
+▎ Claim $100/month in API credits: https://clau.de/api-credits
+  1 more notice hidden (ctrl+o to expand)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  tmux focus-events off · add '… · ✘ Auto-update failed: no write permission …
+────────────────────────────────────────────────────────────────────────────────
+❯ Try "how do I log an error?"
+────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)

@@ -26,13 +26,32 @@ import java.io.IOException;
 public interface SpawnPromptInjector {
 
     /**
+     * UC-102 (Bug 1) — the <b>sessions-domain</b> outcome of an {@link #inject} call, so the
+     * sessions facade can audit {@code SESSION_WORKSPACE_INJECT} with the REAL result instead of an
+     * unconditional {@code "ok"} (AC5). This enum is deliberately defined in the {@code sessions}
+     * domain and is NOT the {@code stream} domain's {@code InputInjectionService.SpawnInjectOutcome}
+     * — the implementing facade ({@code stream}) maps its own outcome onto this one, so the only
+     * package edge stays {@code stream → sessions} (acyclic, per this port's DI-seam contract).
+     */
+    enum InjectOutcome {
+        /** Prompt was ready, the typed literal was confirmed on the pane, and exactly one Enter submitted it. */
+        SUBMITTED,
+        /** The composer never became ready within the gate timeout — NOTHING was typed and no Enter was sent. */
+        PROMPT_NOT_READY,
+        /** The literal was typed but never echoed back, so it was NOT submitted (graceful degrade). */
+        TYPE_NOT_CONFIRMED
+    }
+
+    /**
      * Type {@code text} into session {@code n}'s live main pane and submit it
-     * (press Enter) — exactly once. Used by the UC-98 post-spawn choreography to
-     * pre-seed the "We will work in the project &lt;folder&gt;." setup prompt
+     * (press Enter) — exactly once. Used by the UC-98/UC-102 post-spawn choreography to
+     * pre-seed the "We will work in the project /workspace/&lt;folder&gt;." setup prompt
      * before the user attaches (AC4/AC6).
      *
      * @param n    the target session number
      * @param text the fixed setup prompt to type and submit
+     * @return the real outcome — {@link InjectOutcome#SUBMITTED} ONLY when the message was actually
+     *     submitted; a failure outcome otherwise (AC5)
      */
-    void inject(int n, String text) throws IOException;
+    InjectOutcome inject(int n, String text) throws IOException;
 }

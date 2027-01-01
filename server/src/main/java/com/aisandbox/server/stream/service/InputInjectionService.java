@@ -60,23 +60,91 @@ public class InputInjectionService {
     public static final String PINNED_CLAUDE_VERSION = "2.1.337";
 
     /**
-     * UC-98 (Bug 1) — the pane substring that marks Claude's interactive input prompt box as
-     * READY to accept a keystroke, used ONLY by the spawn-scoped {@link #injectSpawnPrompt}
-     * gate. This is a <b>substring-presence</b> check (NOT a structural TUI parse, so it stays
-     * off the Node pane-parser's pin surface); it is pinned to {@link #PINNED_CLAUDE_VERSION}
-     * alongside every other keystroke mapping in this class.
+     * UC-98/UC-102 (Bug 1) — the default-footer hint substring that marks Claude's interactive
+     * composer box as READY when the session runs WITHOUT {@code --dangerously-skip-permissions}.
+     * {@code "? for shortcuts"} is the idle-composer footer Claude Code renders once the input box
+     * is interactive and empty. Kept as one of {@link #COMPOSER_FOOTER_MARKERS}.
      *
-     * <p>{@code "for shortcuts"} is the idle-composer footer hint ({@code "? for shortcuts"})
-     * Claude Code renders once the input box is interactive and empty — it is absent while the
-     * TUI is still booting, which is exactly the spawn race Bug 1 fixes: the container readiness
-     * marker ({@code /tmp/aisandbox-ready}) means the tmux session exists, NOT that Claude's
-     * prompt is live. The needle is matched case-insensitively on a whitespace-flattened capture
-     * so an 80-column wrap cannot hide it. <b>QA must live-verify this marker against the pinned
-     * build</b> (top TUI-pin risk); if it proves unreliable at 80 cols the documented fallback is
-     * the {@code "Claude Code v" + PINNED_CLAUDE_VERSION} welcome banner. A version bump re-checks
-     * this constant together with the other pinned mappings.
+     * <p>UC-102 fixes the original single-marker gate: spawned sessions ALWAYS launch with
+     * {@code --dangerously-skip-permissions}, whose footer reads {@code "⏵⏵ bypass permissions on
+     * (shift+tab to cycle) · ← for agents"} and never contains {@code "for shortcuts"} — so the
+     * old gate timed out every time and nothing was ever injected. The readiness predicate now
+     * recognises the bypass footer too (see {@link #BYPASS_FOOTER_MARKER}) and guards against
+     * blocking overlays (see {@link #BLOCKING_OVERLAY_MARKERS}). All three are pinned to
+     * {@link #PINNED_CLAUDE_VERSION} and matched case-insensitively on a whitespace-flattened
+     * capture so an 80-column wrap (AC2) cannot hide them.
      */
     public static final String PROMPT_READY_MARKER = "for shortcuts";
+
+    /**
+     * UC-102 (Bug 1) — a stable fragment of the {@code --dangerously-skip-permissions} composer
+     * footer {@code "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents"}. Because every
+     * spawned session runs bypass, THIS footer (not {@link #PROMPT_READY_MARKER}) is what the gate
+     * normally sees. The fragment deliberately omits the fragile {@code ⏵⏵}/{@code ·}/{@code ←}
+     * glyphs and is matched on the whitespace-flattened/case-folded capture, so an 80-column wrap
+     * (AC2) still matches.
+     */
+    public static final String BYPASS_FOOTER_MARKER = "bypass permissions on";
+
+    /**
+     * UC-102 (Bug 1) — the composer-ready footer affordances. The composer footer is drawn when
+     * ANY of these is present (default OR bypass footer), and — QA-verified against the real
+     * 2.1.337/2.1.169 captures — every blocking overlay (boot / trust / login / onboarding /
+     * question / plan-approval) REPLACES the footer rather than layering over it, so footer-presence
+     * is the primary readiness signal: it is absent on exactly the screens that are not ready.
+     * {@link #promptReady} additionally requires NO {@link #BLOCKING_OVERLAY_MARKERS} as
+     * defense-in-depth (see that field's doc).
+     */
+    public static final List<String> COMPOSER_FOOTER_MARKERS = List.of(PROMPT_READY_MARKER, BYPASS_FOOTER_MARKER);
+
+    /**
+     * UC-102 (Bug 1) — affordance substrings of the blocking overlays Claude Code can draw OVER a
+     * bypass session before (or instead of) the interactive composer. Any of these present forces
+     * {@link #promptReady} to return {@code false}. Each fragment is matched on the same
+     * whitespace-flattened/case-folded capture as the footer markers.
+     *
+     * <p><b>This guard is defense-in-depth, not the primary AC3 rejecter.</b> QA verified against
+     * the real captured panes (2.1.337 AND 2.1.169) that every one of these overlays REPLACES the
+     * composer footer — the trust/login/onboarding/question/plan-approval screen does NOT render the
+     * bypass footer underneath. So {@link #promptReady} already rejects them via footer-ABSENCE (the
+     * {@link #COMPOSER_FOOTER_MARKERS} positive fails). This marker list is belt-and-suspenders
+     * against a hypothetical future build where a footer co-renders with an overlay; it is cheap and
+     * correct to keep, but readiness does not depend on any of these matching today.
+     *
+     * <p>Coverage (pinned to {@link #PINNED_CLAUDE_VERSION}):
+     * <ul>
+     *   <li><b>trust folder</b> prompt — {@code "quick safety check"} (the real 2.1.337/2.1.169
+     *       wording is {@code "Quick safety check: Is this a project you created or one you
+     *       trust?"}, QA-confirmed);</li>
+     *   <li><b>login / auth method</b> picker — {@code "select login method"}, {@code "claude
+     *       account with subscription"}, {@code "paste code here"} (best-effort fragments);</li>
+     *   <li><b>onboarding</b> (theme / terminal setup) — {@code "let's get started"}, {@code
+     *       "choose the text style"}, {@code "choose the option that looks best"} (best-effort);</li>
+     *   <li><b>AskUserQuestion</b> sheet — {@code "type something"}, {@code "chat about this"}
+     *       (the free-text affordance rows, mirroring the Node pane-parser's
+     *       {@code PENDING_QUESTION_CHROME.affordance} without depending on it);</li>
+     *   <li><b>ExitPlanMode</b> plan-approval — {@code "would you like to proceed"}, {@code "ready
+     *       to code"} (mirrors {@code PLAN_APPROVAL_CHROME.marker}).</li>
+     * </ul>
+     *
+     * <p>Because the footer-absence check is the real rejecter, the login/onboarding fragments above
+     * being approximate does not affect correctness; they are documentation of intent plus a second
+     * line of defense. Boot is likewise rejected by footer-absence (the composer footer is not yet
+     * drawn); the welcome/tips banner is deliberately NOT a marker, since it also renders when the
+     * composer is genuinely ready.
+     */
+    public static final List<String> BLOCKING_OVERLAY_MARKERS = List.of(
+            "quick safety check",
+            "select login method",
+            "claude account with subscription",
+            "paste code here",
+            "let's get started",
+            "choose the text style",
+            "choose the option that looks best",
+            "type something",
+            "chat about this",
+            "would you like to proceed",
+            "ready to code");
 
     /** UC-98 (Bug 1) — how long to poll {@code capture-pane} for the ready prompt before degrading. */
     private static final Duration SPAWN_GATE_TIMEOUT = Duration.ofSeconds(30);
@@ -565,12 +633,27 @@ public class InputInjectionService {
     }
 
     /**
-     * Is Claude's interactive input prompt box present on {@code paneText}? A substring-presence
-     * check for {@link #PROMPT_READY_MARKER} on a whitespace-flattened, case-folded capture (so an
-     * 80-column wrap of the footer hint cannot hide the marker). NOT a structural TUI parse.
+     * UC-102 — is Claude's interactive composer ready to accept a keystroke on {@code paneText}?
+     * The predicate is {@code (a composer footer is drawn) AND NOT (a blocking overlay is drawn)}:
+     * a footer from {@link #COMPOSER_FOOTER_MARKERS} must be present AND no marker from
+     * {@link #BLOCKING_OVERLAY_MARKERS} may be present. Each check is a substring-presence test on a
+     * whitespace-flattened, case-folded capture (so an 80-column wrap cannot hide a marker — AC2);
+     * it is NOT a structural TUI parse, so it stays off the Node pane-parser's pin surface.
+     *
+     * <p>AC3 (never fire on boot/trust/login/onboarding/question) is satisfied primarily by the
+     * footer-presence half: QA verified on the real 2.1.337/2.1.169 captures that each such overlay
+     * REPLACES the composer footer, so footer-absence already rejects them. The NOT-overlay half is
+     * defense-in-depth against a future build where a footer might co-render with an overlay (see
+     * {@link #BLOCKING_OVERLAY_MARKERS}). Package-private so QA can drive it directly against real
+     * captured fixtures.
      */
-    private static boolean promptReady(String paneText) {
-        return paneContains(paneText, PROMPT_READY_MARKER);
+    static boolean promptReady(String paneText) {
+        boolean footerPresent = COMPOSER_FOOTER_MARKERS.stream().anyMatch(m -> paneContains(paneText, m));
+        if (!footerPresent) {
+            return false;
+        }
+        boolean overlayPresent = BLOCKING_OVERLAY_MARKERS.stream().anyMatch(m -> paneContains(paneText, m));
+        return !overlayPresent;
     }
 
     /** Whitespace-flattened, case-insensitive substring-presence test. Null-safe (empty needle → false). */

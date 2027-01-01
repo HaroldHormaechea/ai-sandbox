@@ -35,7 +35,7 @@ key to the whole feature.
 
 2. **CUDA userspace** — the opt-in **`gpu`** devtool capability.
    The CUDA toolkit/libraries are **not baked into the base image**
-   (`node:20-bookworm-slim`). They are provisioned on demand into the persisted
+   (`node:22-bookworm-slim`). They are provisioned on demand into the persisted
    `/workspace/environment-utilities/gpu/` cache by `aisandbox-gpu install` when
    the `gpu` capability is selected (via `./setup.sh --reconfigure`). Non-GPU
    users pay **no image-size cost** — the base image is unchanged.

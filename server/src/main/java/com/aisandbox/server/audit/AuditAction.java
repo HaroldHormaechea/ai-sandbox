@@ -48,6 +48,11 @@ public enum AuditAction {
     // ran. Payload carries {image, durationMs[, error]}; result is ok / fail.
     // Distinguishes a long "warming up" build from a hard session spawn_failed.
     SANDBOX_IMAGE_WARM,
+    // UC-103 — a background rebuild triggered because the present image was STALE.
+    // Payload carries {image, attempt[, durationMs, nextAttempt, delaySeconds, error]};
+    // result is ok / fail / retry_scheduled / skipped_locked. Distinct from the
+    // UC-77 cold warm (SANDBOX_IMAGE_WARM) and from a hard SESSION_SPAWN failure.
+    SANDBOX_IMAGE_STALE_REBUILD,
     HEALTHZ_FAIL,
     // UC-84 — the Android client asked the server to check GitHub for a newer
     // server-v* release (GET /v1/server/update/check). Payload carries
@@ -59,12 +64,15 @@ public enum AuditAction {
     // restart is performed by the independent root ai-sandbox-updater unit, NOT
     // by the server — so this line records only that the trigger was emitted.
     SERVER_UPDATE_APPLY,
-    // UC-98 — the server auto-injected the workspace-project setup prompt
-    // ("We will work in the project <folder>.") into a freshly-spawned session
-    // after its readiness marker came up. Payload carries {n, project}; result
-    // is ok (injected once), skip (stale/absent project id — AC10, or readiness
-    // never confirmed), or fail (the inject itself errored — non-fatal, the
-    // session is already spawned). Never retried / re-injected.
+    // UC-98/UC-102 — the server auto-injected the workspace-project setup prompt
+    // ("We will work in the project /workspace/<folder>.") into a freshly-spawned
+    // session after its readiness marker came up. Payload carries {n, project};
+    // result is the REAL inject outcome (UC-102 AC5 — never a false "ok"):
+    // ok (typed + submitted exactly once), prompt-not-ready (the composer gate
+    // timed out, nothing typed), type-not-confirmed (typed but never echoed, not
+    // submitted), skip (stale/absent project id — AC10, or readiness never
+    // confirmed), or fail (the inject itself errored — non-fatal, the session is
+    // already spawned). Never retried / re-injected.
     SESSION_WORKSPACE_INJECT;
 
     public String wire() {

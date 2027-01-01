@@ -56,7 +56,7 @@ log() { printf '  [aisandbox-gpu] %s\n' "$*" >&2; }
 die() { printf '  [aisandbox-gpu] ERROR: %s\n' "$*" >&2; exit 1; }
 
 # pick a python interpreter with pip. CUDA wheels are the rootless-friendly way
-# to lay down the userspace (no apt/root). node:20 base ships no python, so a GPU
+# to lay down the userspace (no apt/root). node:22 base ships no python, so a GPU
 # session needs python3 — report clearly if absent rather than crashing.
 find_python() {
     local p
