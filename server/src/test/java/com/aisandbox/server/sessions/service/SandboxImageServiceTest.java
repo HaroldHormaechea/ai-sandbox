@@ -13,11 +13,13 @@ import static org.mockito.Mockito.when;
 import com.aisandbox.server.audit.AuditAction;
 import com.aisandbox.server.audit.AuditLogger;
 import com.aisandbox.server.cli.secrets.EnsureSandboxImage;
+import com.aisandbox.server.cli.secrets.ImageBuildLock;
 import com.aisandbox.server.cli.secrets.ServerVersion;
 import com.aisandbox.server.config.ServerProperties;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -26,6 +28,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * UC-77 — the server-side warm-up of the {@code ai-context:latest} sandbox
@@ -172,31 +175,6 @@ class SandboxImageServiceTest {
         // No warm-build audit line on the no-op path. (4 args pins the Object...
         // overload, disambiguating it from the Map<String,?> overload.)
         verify(audit, never()).logEvent(eq(AuditAction.SANDBOX_IMAGE_WARM), any(), any(), any());
-    }
-
-    @Test
-    void stale_image_is_left_in_place_no_build_on_warm_path() throws Exception {
-        ProcessExecutor executor = mock(ProcessExecutor.class);
-        AtomicInteger buildCount = new AtomicInteger();
-
-        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
-            List<String> argv = inv.getArgument(0);
-            if (isClassifyInspect(argv)) {
-                return new ProcessExecutor.Result(0, "server-v0.0.1", ""); // != version ⇒ STALE
-            }
-            if (isBuild(argv)) {
-                buildCount.incrementAndGet();
-            }
-            return new ProcessExecutor.Result(0, "", "");
-        });
-
-        SandboxImageService svc =
-                new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), mock(AuditLogger.class));
-
-        assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
-        assertThat(buildCount.get())
-                .as("a STALE image is the upgrade path's job to refresh, not the warm path's")
-                .isZero();
     }
 
     // ── AC5 — CAS: exactly one build under concurrent warm() callers ─────
@@ -416,5 +394,321 @@ class SandboxImageServiceTest {
         Thread.sleep(100);
         // Only the single warm() classify ran; warmAsync short-circuited.
         verify(executor, times(1)).run(anyList(), any(), any(Duration.class));
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // UC-103 — STALE image ⇒ non-blocking background rebuild
+    // ══════════════════════════════════════════════════════════════════════
+
+    /** A present-but-stale label (non-zero is ABSENT; equal is CURRENT; anything else is STALE). */
+    private static final String STALE_LABEL = "server-v0.0.1";
+
+    /**
+     * AC1/AC2 + AC5 success path — a STALE image on {@code warm()}:
+     *
+     * <ul>
+     *   <li>returns {@link SandboxImageState#READY} immediately (the gate never
+     *       flips to {@code BUILDING} — spawning stays available on the old
+     *       image, no 503 — AC2);</li>
+     *   <li>rebuilds off-thread (AC1) through the SAME version-stamped {@link
+     *       EnsureSandboxImage} build argv, bounded by {@code
+     *       imageBuildTimeoutSeconds} (not the spawn timeout);</li>
+     *   <li>on success leaves the state READY and emits a DISTINCT {@code
+     *       SANDBOX_IMAGE_STALE_REBUILD / ok} audit line (AC4b) — never a
+     *       {@code SANDBOX_IMAGE_WARM} line and never {@code spawn_failed}.</li>
+     * </ul>
+     */
+    @Test
+    void stale_image_triggers_background_rebuild_and_stays_ready(@TempDir Path tmp) throws Exception {
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+        AtomicReference<List<String>> buildArgv = new AtomicReference<>();
+        AtomicReference<Duration> buildTimeout = new AtomicReference<>();
+        AtomicInteger buildCount = new AtomicInteger();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            Duration to = inv.getArgument(2);
+            if (isClassifyInspect(argv)) {
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // present, label != version ⇒ STALE
+            }
+            if (isBuild(argv)) {
+                buildCount.incrementAndGet();
+                buildArgv.set(argv);
+                buildTimeout.set(to);
+                return new ProcessExecutor.Result(0, "", ""); // rebuild OK
+            }
+            return new ProcessExecutor.Result(0, "", ""); // post-build present probe OK
+        });
+
+        SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        svc.setLockPath(tmp.resolve("image-build.lock"));
+
+        // AC2 — warm() returns READY synchronously; the gate never flips to BUILDING.
+        assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
+        assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
+
+        // AC1 — the rebuild ran off-thread; wait for it to settle.
+        awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.SUCCEEDED);
+
+        assertThat(buildCount.get())
+                .as("the STALE image must be rebuilt exactly once")
+                .isEqualTo(1);
+        // The rebuild went through the SAME static argv builder and stamped the version.
+        assertThat(buildArgv.get())
+                .containsSequence("docker", "compose")
+                .endsWith(
+                        "build",
+                        "--build-arg",
+                        EnsureSandboxImage.BUILD_ARG + "=" + VERSION,
+                        EnsureSandboxImage.COMPOSE_SERVICE);
+        // Bounded by the warm-build budget, NOT the tight per-request spawn timeout.
+        assertThat(buildTimeout.get())
+                .as("the background rebuild must use imageBuildTimeoutSeconds, not spawn-timeout-seconds")
+                .isEqualTo(Duration.ofSeconds(ServerProperties.IMAGE_BUILD_TIMEOUT_SECONDS_DEFAULT));
+
+        // State is still READY after a successful rebuild (never FAILED/BUILDING).
+        assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
+        // AC4b — a DISTINCT stale-rebuild ok audit line (not SANDBOX_IMAGE_WARM).
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "ok")).isEqualTo(1);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_WARM, "ok"))
+                .as("a stale rebuild must NOT masquerade as the UC-77 cold warm")
+                .isZero();
+    }
+
+    /**
+     * AC4a/AC4b — a FAILED background rebuild:
+     *
+     * <ul>
+     *   <li>leaves the gate state {@code READY} (NOT {@code FAILED}) — the old
+     *       image is still present and spawnable, so the spawn gate must never
+     *       503 on a stale-rebuild failure (AC4a);</li>
+     *   <li>emits a DISTINCT {@code SANDBOX_IMAGE_STALE_REBUILD / fail} audit
+     *       line (AC4b).</li>
+     * </ul>
+     *
+     * <p>Retries are suppressed here (a no-op {@link
+     * SandboxImageService.DelayedRunner}) so this test pins the single-failure
+     * contract; the bounded-retry behaviour is pinned separately below.
+     */
+    @Test
+    void failed_background_rebuild_keeps_old_image_ready_and_audits_fail(@TempDir Path tmp) throws Exception {
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            if (isClassifyInspect(argv)) {
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // STALE
+            }
+            if (isBuild(argv)) {
+                return new ProcessExecutor.Result(2, "", "compose build blew up"); // rebuild FAILS
+            }
+            return new ProcessExecutor.Result(0, "", "");
+        });
+
+        SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        svc.setLockPath(tmp.resolve("image-build.lock"));
+        // Swallow the retry so exactly one attempt runs for this assertion.
+        svc.setDelayedRunner((task, delay, unit) -> {
+            /* no retry */
+        });
+
+        assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
+        awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.FAILED);
+
+        // AC4a — the failure does NOT flip the spawn gate to FAILED; the old
+        // image is still present and spawnable.
+        assertThat(svc.state())
+                .as("a stale-rebuild failure must leave the gate READY (old image still usable) — NOT FAILED")
+                .isEqualTo(SandboxImageState.READY);
+        // AC4b — a distinct fail audit line (never a spawn_failed).
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "fail")).isEqualTo(1);
+    }
+
+    /**
+     * AC4c / AC11 — a repeatedly-failing rebuild retries in a BOUNDED way: no
+     * tight loop and no permanent give-up after a single failure. Driving the
+     * {@link SandboxImageService.DelayedRunner} seam synchronously, the chain
+     * runs exactly {@code imageStaleRebuildMaxAttempts} attempts this JVM run
+     * (each failure {@code retry_scheduled} until the last), then stops — the
+     * state never flips to FAILED, so the old image keeps serving throughout.
+     */
+    @Test
+    void failed_rebuild_retries_bounded_then_gives_up_this_jvm_run(@TempDir Path tmp) throws Exception {
+        int maxAttempts = props().limits().imageStaleRebuildMaxAttempts();
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+        AtomicInteger buildCount = new AtomicInteger();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            if (isClassifyInspect(argv)) {
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // STALE
+            }
+            if (isBuild(argv)) {
+                buildCount.incrementAndGet();
+                return new ProcessExecutor.Result(2, "", "still failing"); // every attempt fails
+            }
+            return new ProcessExecutor.Result(0, "", "");
+        });
+
+        SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        svc.setLockPath(tmp.resolve("image-build.lock"));
+        // Run each scheduled retry immediately (deterministic — ignore the delay).
+        svc.setDelayedRunner((task, delay, unit) -> task.run());
+
+        assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
+
+        // Wait for the whole bounded chain to drain.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (buildCount.get() < maxAttempts && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+
+        assertThat(buildCount.get())
+                .as("the retry chain must run exactly imageStaleRebuildMaxAttempts attempts, then stop (no tight loop)")
+                .isEqualTo(maxAttempts);
+        // Give any erroneous extra retry a moment to (not) fire.
+        Thread.sleep(100);
+        assertThat(buildCount.get())
+                .as("no permanent tight loop — the chain stops after the cap this JVM run")
+                .isEqualTo(maxAttempts);
+
+        // Every attempt audited a fail; every non-final failure scheduled a retry.
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "fail")).isEqualTo(maxAttempts);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "retry_scheduled"))
+                .as("a retry is scheduled after each failure except the last (no give-up after one failure)")
+                .isEqualTo(maxAttempts - 1L);
+        // The spawn gate stayed READY the whole time (old image usable).
+        assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
+        assertThat(svc.staleRebuildStatus()).isEqualTo(SandboxImageService.StaleRebuildStatus.FAILED);
+    }
+
+    /**
+     * AC5 / AC11 + A2 — the cross-process single-flight guard. When another
+     * build already holds the shared {@link ImageBuildLock} (the CLI {@code
+     * onboard --rebuild-image}, or a still-running {@code docker build} from a
+     * JVM that died mid-rebuild), the background stale rebuild acquires it
+     * NON-BLOCKING, sees the contention, and SKIPS — it never starts a second
+     * concurrent build and it never wedges. The skip is audited distinctly
+     * ({@code skipped_locked}).
+     */
+    @Test
+    void stale_rebuild_skips_when_another_build_holds_the_lock(@TempDir Path tmp) throws Exception {
+        Path lock = tmp.resolve("image-build.lock");
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+        AtomicInteger buildCount = new AtomicInteger();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            if (isClassifyInspect(argv)) {
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // STALE
+            }
+            if (isBuild(argv)) {
+                buildCount.incrementAndGet();
+            }
+            return new ProcessExecutor.Result(0, "", "");
+        });
+
+        SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        svc.setLockPath(lock);
+
+        // Simulate "another process is already building" by holding the SAME
+        // OS lock for the whole stale-rebuild attempt.
+        try (ImageBuildLock.Handle other = ImageBuildLock.tryAcquire(lock)) {
+            assertThat(other.acquired())
+                    .as("test precondition — the simulated other builder must hold the lock")
+                    .isTrue();
+
+            assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
+            awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.SKIPPED_LOCKED);
+        }
+
+        assertThat(buildCount.get())
+                .as("AC5 — the background rebuild must NOT start a second concurrent build while the lock is held")
+                .isZero();
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "skipped_locked"))
+                .as("the skip must be audited distinctly")
+                .isEqualTo(1);
+        assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
+    }
+
+    /**
+     * A2 (re-detect on next start) — a server restart is a FRESH {@link
+     * SandboxImageService} with an empty in-process guard; as long as the image
+     * is still STALE (the interrupted build never completed and relabelled it),
+     * the new instance re-detects STALE on {@code warm()} and re-triggers the
+     * background rebuild. Here the lock is free (the dead JVM released its OS
+     * advisory lock on death), so the rebuild proceeds to success.
+     */
+    @Test
+    void next_start_redetects_stale_and_retriggers_rebuild(@TempDir Path tmp) throws Exception {
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+        AtomicInteger buildCount = new AtomicInteger();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            if (isClassifyInspect(argv)) {
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // still STALE on the next start
+            }
+            if (isBuild(argv)) {
+                buildCount.incrementAndGet();
+                return new ProcessExecutor.Result(0, "", "");
+            }
+            return new ProcessExecutor.Result(0, "", "");
+        });
+
+        // A brand-new service instance == the next server start after an
+        // interrupted rebuild (fresh in-process single-flight guard + ABSENT state).
+        SandboxImageService nextStart = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        nextStart.setLockPath(tmp.resolve("image-build.lock")); // free lock — the dead JVM released it on death
+
+        assertThat(nextStart.warm()).isEqualTo(SandboxImageState.READY);
+        awaitStaleRebuild(nextStart, SandboxImageService.StaleRebuildStatus.SUCCEEDED);
+
+        assertThat(buildCount.get())
+                .as("A2 — the next start must re-detect STALE and re-trigger the background rebuild")
+                .isEqualTo(1);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "ok")).isEqualTo(1);
+    }
+
+    // ── helpers ──────────────────────────────────────────────────────────
+
+    /** Poll until the background stale-rebuild reaches {@code target} (or fail after a deadline). */
+    private static void awaitStaleRebuild(SandboxImageService svc, SandboxImageService.StaleRebuildStatus target)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (svc.staleRebuildStatus() != target && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertThat(svc.staleRebuildStatus())
+                .as("the background stale rebuild should reach %s within the deadline", target)
+                .isEqualTo(target);
+    }
+
+    /**
+     * Recording {@link AuditLogger} double — captures (action, outcome) pairs so
+     * the background-thread audit lines can be counted deterministically without
+     * the fragility of Mockito varargs matchers. Thread-safe: the stale-rebuild
+     * daemon thread writes while the test thread reads.
+     */
+    private static final class RecordingAudit extends AuditLogger {
+        private final List<Entry> entries = new CopyOnWriteArrayList<>();
+
+        private record Entry(AuditAction action, String outcome) {}
+
+        @Override
+        public void logEvent(AuditAction action, String outcome, Object... fields) {
+            entries.add(new Entry(action, outcome));
+        }
+
+        long count(AuditAction action, String outcome) {
+            return entries.stream()
+                    .filter(e -> e.action() == action && outcome.equals(e.outcome()))
+                    .count();
+        }
     }
 }
