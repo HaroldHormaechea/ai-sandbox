@@ -108,8 +108,8 @@ public final class ApiDtos {
                                     + " GET /v1/workspace/projects). Omit / null for the \"None\" default, which"
                                     + " preserves today's spawn behaviour exactly (no setup prompt injected). When a"
                                     + " real project is chosen, the server auto-injects and submits"
-                                    + " \"We will work in the project {folder}.\" into the session's Claude once it is"
-                                    + " ready, before the user attaches.",
+                                    + " \"We will work in the project /workspace/{folder}.\" into the session's Claude"
+                                    + " once it is ready, before the user attaches.",
                             example = "my-project")
                     @Pattern(regexp = "[A-Za-z0-9._+\\- ]{1,128}")
                     String workspaceProject) {}

@@ -291,8 +291,26 @@ fi
 #   2. wipe the pane (visible + scrollback) so the next attach lands clean
 #   3. relaunch claude so it's ready for the next ./attach
 # The tmux session itself never dies.
+#
+# UC-102 (Bug 2): each iteration launches claude through a one-shot subshell that
+# exports CLAUDE_PID = its OWN pid before exec'ing claude, so a command the agent
+# runs can read /proc/$CLAUDE_PID/cmdline (check-bypass-permissions.sh) and see the
+# session's real claude process. Mechanics:
+#   sh -c 'exec env CLAUDE_PID=$$ claude --session-id "$1" --dangerously-skip-permissions' _ "$cid"
+#   - $$ is the subshell's pid; `exec env … claude` keeps that SAME pid all the way
+#     to claude (env assignments are not argv tokens and env exec's claude in place),
+#     so CLAUDE_PID holds claude's actual pid and is re-derived every restart (never
+#     stale across the loop). The literal `claude --session-id` and the exact claude
+#     argv (`claude --session-id <uuid> --dangerously-skip-permissions`) are preserved
+#     byte-for-byte, so `ps`-grep, --session-id handling, and aisandbox-conversation-tail
+#     cmdline parsing are all unaffected (AC11). Claude Code 2.1.169 does NOT set
+#     CLAUDE_PID natively, so the export is load-bearing there; it is harmless on any
+#     build that does (QA confirms 2.1.337's native behaviour in the AC12 container).
+#   - The inner single quotes are escaped out of the outer single-quoted tmux command
+#     string via the '\'' close-escape-reopen idiom so the loop shell — not this
+#     entrypoint — sees the literal `sh -c 'exec env CLAUDE_PID=$$ claude …' _ "$cid"`.
 tmux new-session -d -s main -c "$START_DIR" \
-    'while true; do cid="$(cat /proc/sys/kernel/random/uuid)"; claude --session-id "$cid" --dangerously-skip-permissions; tmux detach-client -s main 2>/dev/null; printf "\033c\033[3J"; sleep 1; done'
+    'while true; do cid="$(cat /proc/sys/kernel/random/uuid)"; sh -c '\''exec env CLAUDE_PID=$$ claude --session-id "$1" --dangerously-skip-permissions'\'' _ "$cid"; tmux detach-client -s main 2>/dev/null; printf "\033c\033[3J"; sleep 1; done'
 
 # UC-27 — signal readiness AFTER the main tmux session exists (capabilities are
 # already provisioned above, so toolchains are ready at handover). spawn.sh polls

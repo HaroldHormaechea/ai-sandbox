@@ -59,12 +59,15 @@ public enum AuditAction {
     // restart is performed by the independent root ai-sandbox-updater unit, NOT
     // by the server — so this line records only that the trigger was emitted.
     SERVER_UPDATE_APPLY,
-    // UC-98 — the server auto-injected the workspace-project setup prompt
-    // ("We will work in the project <folder>.") into a freshly-spawned session
-    // after its readiness marker came up. Payload carries {n, project}; result
-    // is ok (injected once), skip (stale/absent project id — AC10, or readiness
-    // never confirmed), or fail (the inject itself errored — non-fatal, the
-    // session is already spawned). Never retried / re-injected.
+    // UC-98/UC-102 — the server auto-injected the workspace-project setup prompt
+    // ("We will work in the project /workspace/<folder>.") into a freshly-spawned
+    // session after its readiness marker came up. Payload carries {n, project};
+    // result is the REAL inject outcome (UC-102 AC5 — never a false "ok"):
+    // ok (typed + submitted exactly once), prompt-not-ready (the composer gate
+    // timed out, nothing typed), type-not-confirmed (typed but never echoed, not
+    // submitted), skip (stale/absent project id — AC10, or readiness never
+    // confirmed), or fail (the inject itself errored — non-fatal, the session is
+    // already spawned). Never retried / re-injected.
     SESSION_WORKSPACE_INJECT;
 
     public String wire() {
