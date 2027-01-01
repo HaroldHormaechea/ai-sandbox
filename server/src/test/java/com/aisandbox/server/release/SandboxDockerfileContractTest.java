@@ -134,4 +134,81 @@ class SandboxDockerfileContractTest {
                 .as("UC-102 AC8 — SandboxDockerfile MUST install `procps` (provides ps/pgrep)")
                 .containsPattern("(?m)(^|\\s)procps(\\s|\\\\|$)");
     }
+
+    /**
+     * UC-102 (verification addendum) — the base image MUST be {@code node:22-bookworm-slim}. The old
+     * {@code node:20-bookworm-slim} (npm 10.8.2) froze {@code npm install -g @anthropic-ai/claude-code}
+     * every run inside {@code docker build}; node:22 (npm 10.9.9) installs it in ~4 s, and Claude Code
+     * 2.1.337 declares {@code node >=22}. Still a single glibc/Debian (bookworm) base (UC-27). This pins
+     * the default so a regression to an older Node major turns the test red.
+     */
+    @Test
+    void dockerfile_base_image_is_node22_bookworm_slim() throws IOException {
+        String text = dockerfile();
+        assertThat(text)
+                .as("UC-102 — SandboxDockerfile MUST default BASE_IMAGE to node:22-bookworm-slim")
+                .containsPattern("(?m)^\\s*ARG\\s+BASE_IMAGE\\s*=\\s*node:22-bookworm-slim\\s*$");
+        assertThat(text)
+                .as("UC-102 — the frozen node:20 base MUST NOT be the default any more")
+                .doesNotContainPattern("(?m)^\\s*ARG\\s+BASE_IMAGE\\s*=\\s*node:20-bookworm-slim\\s*$");
+    }
+
+    /**
+     * UC-102 (verification addendum) — the primary fix for the build-time install freeze is the
+     * node:22 base (see {@link #dockerfile_base_image_is_node22_bookworm_slim()}); as a SECOND line
+     * of defence the Claude Code install MUST also be wrapped in a hard per-attempt
+     * {@code timeout -k} and a bounded retry loop. Measured: node:20-bookworm-slim (npm 10.8.2) froze
+     * the install every run inside {@code docker build} and ignored SIGTERM (needed the {@code -k}
+     * SIGKILL); node:22 (npm 10.9.9) installs in ~4 s. The loop MUST clean the npm cache between
+     * attempts (a half-finished download must not poison the next try) and fail hard when every
+     * attempt is exhausted (the layer's {@code set -eu} + an explicit {@code exit 1}). The retry
+     * LOGIC is exercised by {@code server/src/test/e2e/uc102-npm-install-retry-unit.sh}; this is the
+     * drift guard that the Dockerfile still carries the constructs.
+     */
+    @Test
+    void dockerfile_wraps_claude_code_install_in_a_bounded_timeout_retry_loop() throws IOException {
+        String text = dockerfile();
+        // The install runs UNDER `timeout -k` (SIGKILL after a grace, so a frozen npm really dies).
+        assertThat(text)
+                .as("UC-102 — `npm install -g @anthropic-ai/claude-code` MUST run under `timeout -k`")
+                .containsPattern("(?s)timeout\\s+-k\\b.*?npm\\s+install\\s+-g\\s+@anthropic-ai/claude-code");
+        // Bounded retries + cache-clean between attempts + hard failure when exhausted.
+        assertThat(text)
+                .as("UC-102 — install MUST retry a bounded number of attempts")
+                .contains("NPM_INSTALL_ATTEMPTS");
+        assertThat(text)
+                .as("UC-102 — install MUST clean the npm cache between attempts")
+                .contains("npm cache clean --force");
+        assertThat(text)
+                .as("UC-102 — exhausting all attempts MUST fail the build (explicit exit 1 under set -eu)")
+                .containsPattern("all \\$npm_attempts attempt\\(s\\) failed/timed out");
+    }
+
+    /**
+     * UC-102 (verification addendum) — every network fetch in the base-userland layer MUST survive a
+     * stalled transfer: {@code --connect-timeout} bounds the handshake and {@code --speed-limit}/
+     * {@code --speed-time} abort a frozen transfer rather than sitting on a dead socket, with
+     * {@code --retry} re-pulling transient failures. The gitleaks download additionally MUST NOT be
+     * piped straight into {@code tar}: the RUN shell is {@code /bin/sh} (dash, no {@code pipefail}),
+     * so a {@code curl | tar} pipe hides a curl failure behind tar's exit status — it is downloaded to
+     * a temp file first (curl's {@code -f} failure then surfaces directly under {@code set -eu}).
+     */
+    @Test
+    void dockerfile_hardens_network_fetches_against_stalled_transfers() throws IOException {
+        String text = dockerfile();
+        assertThat(text)
+                .as("UC-102 — curl fetches MUST bound the connect + bound/abort a stalled transfer + retry")
+                .contains("--connect-timeout")
+                .contains("--speed-limit")
+                .contains("--speed-time")
+                .contains("--retry");
+        // gitleaks de-piped: curl → temp file, then `tar -f` — no hidden-failure `curl | tar`.
+        assertThat(text)
+                .as("UC-102 — gitleaks MUST be downloaded to a file then extracted (no hidden-failure pipe)")
+                .containsPattern("(?s)curl\\b.*?-o\\s+/tmp/gitleaks\\.tar\\.gz")
+                .contains("tar -xz -C /usr/local/bin -f /tmp/gitleaks.tar.gz gitleaks");
+        assertThat(text)
+                .as("UC-102 — the old hidden-failure `curl | tar` for gitleaks MUST be gone")
+                .doesNotContain("| tar -xz -C /usr/local/bin gitleaks");
+    }
 }
