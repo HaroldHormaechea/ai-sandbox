@@ -116,4 +116,22 @@ class SandboxDockerfileContractTest {
                 .as("UC-97 AC8 — Claude Code MUST NOT be installed unpinned via @latest")
                 .doesNotContain("@anthropic-ai/claude-code@latest");
     }
+
+    /**
+     * UC-102 AC8 — the image MUST install {@code procps} so {@code ps}/{@code pgrep} exist in every
+     * session. Without it the image ships no process tooling, so project-builder's legacy bypass
+     * check {@code ps aux | grep -q "[c]laude.*dangerously-skip-permissions"} can never answer ON
+     * (it errors on a missing {@code ps}). This pins the package into the apt install line; that it
+     * actually works under the container's arbitrary {@code 997:0} uid / {@code /proc} view is proven
+     * by the AC12 real-container verification, not here.
+     */
+    @Test
+    void dockerfile_installs_procps_for_ps_and_pgrep() throws IOException {
+        String text = dockerfile();
+        // The apt-get install layer is a single multi-line RUN; assert `procps` appears as a
+        // whitespace-delimited token somewhere in the Dockerfile's install surface.
+        assertThat(text)
+                .as("UC-102 AC8 — SandboxDockerfile MUST install `procps` (provides ps/pgrep)")
+                .containsPattern("(?m)(^|\\s)procps(\\s|\\\\|$)");
+    }
 }

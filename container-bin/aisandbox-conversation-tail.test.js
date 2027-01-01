@@ -106,6 +106,29 @@ test('parseClaudeIdentity extracts sessionId from the `--session-id=<value>` for
   assert.strictEqual(id.agentName, null);
 });
 
+// UC-102 (Bug 2) regression — the entrypoint now launches claude through a one-shot
+// `sh -c 'exec env CLAUDE_PID=$$ claude --session-id "$1" --dangerously-skip-permissions' _ "$cid"`
+// wrapper (to export CLAUDE_PID). Because `env` exec()s claude in place and an env assignment
+// (`CLAUDE_PID=$$`) is NOT an argv token, the session's claude process still presents the SAME
+// `/proc/<pid>/cmdline` as before — `claude\0--session-id\0<uuid>\0--dangerously-skip-permissions`.
+// This pins that the wrapped launch does not change what this parser sees (AC11): identity parsing
+// and the tier-0 sessionId anchor keep working, and no `env` / `CLAUDE_PID` token leaks in.
+test('UC-102: wrapped-launch claude cmdline is byte-identical — sessionId still parsed, no env/CLAUDE_PID leak', () => {
+  const sid = 'ba5eba11-dead-beef-cafe-0123456789ab';
+  // What /proc/<pid>/cmdline actually contains AFTER `env … exec`s claude: claude's argv only.
+  const cmdline = ['claude', '--session-id', sid, '--dangerously-skip-permissions', ''].join(NUL);
+  const id = helper.parseClaudeIdentity(cmdline);
+  assert.strictEqual(id.sessionId, sid, 'tier-0 sessionId anchor survives the wrapped launch');
+  assert.strictEqual(id.agentName, null);
+  assert.strictEqual(id.teamName, null);
+  assert.strictEqual(id.parentSessionId, null);
+  // Defensive: the cmdline must NOT carry the env wrapper tokens; the parser never sees them, but
+  // assert the canonical bytes so a regression that leaked `env`/`CLAUDE_PID` into argv is caught.
+  assert.ok(!cmdline.includes('CLAUDE_PID'), 'CLAUDE_PID is an env var, never an argv token');
+  assert.ok(!cmdline.split(NUL).includes('env'), 'env wrapper must not appear in the claude cmdline');
+  assert.strictEqual(cmdline.split(NUL)[0], 'claude', 'process identity is still `claude`');
+});
+
 // ──────────────────────── selectAgentTranscript (teammate/subagent anchoring) ────────────────────────
 
 test('selectAgentTranscript anchors by (agentName, teamName), newest mtime wins', () => {

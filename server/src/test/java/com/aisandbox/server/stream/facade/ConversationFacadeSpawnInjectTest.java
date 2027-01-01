@@ -1,5 +1,6 @@
 package com.aisandbox.server.stream.facade;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -75,8 +76,11 @@ class ConversationFacadeSpawnInjectTest {
         when(injection.injectSpawnPrompt(eq(5), eq(InjectTarget.main()), eq(text)))
                 .thenReturn(SpawnInjectOutcome.SUBMITTED);
 
-        facade.inject(5, text);
+        SpawnPromptInjector.InjectOutcome returned = facade.inject(5, text);
 
+        // UC-102 — the port now RETURNS the sessions-domain outcome (no longer void), mapped from
+        // the stream-domain SpawnInjectOutcome so SessionFacade can audit truthfully (AC5).
+        assertThat(returned).isEqualTo(SpawnPromptInjector.InjectOutcome.SUBMITTED);
         // Bug 1 — the spawn path uses the gated injectSpawnPrompt, NOT the shared injectComposer.
         InOrder order = inOrder(injection, audit);
         order.verify(injection).injectSpawnPrompt(eq(5), eq(InjectTarget.main()), eq(text));
@@ -101,8 +105,10 @@ class ConversationFacadeSpawnInjectTest {
         when(injection.injectSpawnPrompt(eq(5), eq(InjectTarget.main()), eq(text)))
                 .thenReturn(SpawnInjectOutcome.PROMPT_NOT_READY);
 
-        facade.inject(5, text);
+        SpawnPromptInjector.InjectOutcome returned = facade.inject(5, text);
 
+        // UC-102 — the failure outcome is mapped onto the sessions-domain enum and returned.
+        assertThat(returned).isEqualTo(SpawnPromptInjector.InjectOutcome.PROMPT_NOT_READY);
         // Graceful degrade — the outcome is surfaced in the audit line, not swallowed.
         verify(audit)
                 .logEvent(
@@ -122,8 +128,9 @@ class ConversationFacadeSpawnInjectTest {
         when(injection.injectSpawnPrompt(eq(5), eq(InjectTarget.main()), eq(text)))
                 .thenReturn(SpawnInjectOutcome.TYPE_NOT_CONFIRMED);
 
-        facade.inject(5, text);
+        SpawnPromptInjector.InjectOutcome returned = facade.inject(5, text);
 
+        assertThat(returned).isEqualTo(SpawnPromptInjector.InjectOutcome.TYPE_NOT_CONFIRMED);
         verify(audit)
                 .logEvent(
                         eq(AuditAction.CONVERSATION_INPUT),

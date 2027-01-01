@@ -271,6 +271,44 @@ val realDockerUc91IsolationTest by tasks.registering(Exec::class) {
     }
 }
 
+// ── UC-102 real-Docker spawn-inject + bypass-detection verification ──────────
+//
+// Drives `server/ci/real-docker-uc102-verification.sh`, which boots a real
+// container of ai-context:latest via the PRODUCTION entrypoint and asserts the
+// two UC-102 fixes END-TO-END in that container: (a) procps gives ps/pgrep under
+// the arbitrary host uid, (b) CLAUDE_PID resolves to the session's own claude and
+// its /proc cmdline carries --dangerously-skip-permissions, (c) the legacy
+// ps-grep bypass check reports ON, (d) the /proc/$CLAUDE_PID/cmdline check reports
+// ON, (h) the nested $$/$1 quoting is correct (CLAUDE_PID == claude PID, literal
+// `claude --session-id` preserved), plus (e) message delivered+submitted+in
+// transcript, (f) no-project injects nothing, (g) a live AskUserQuestion overlay
+// blocks injection — the (e)/(f)/(g) trio needs an authenticated ~/.claude seed
+// (AI_SANDBOX_CLAUDE_CONFIG_SEED) and otherwise SKIPS loudly. It also reports the
+// AC9 open question (does 2.1.337 set CLAUDE_PID natively). A unit test cannot
+// reach any of this: the fix is in the container ENV + the real pinned-version
+// TUI, not the server JAR.
+//
+// Needs `ai-context:latest` → ordered after realDockerOnboardingTest. Gated on
+// AI_SANDBOX_REAL_DOCKER_IT=1 like its siblings; the script does not re-check it.
+val realDockerUc102VerificationTest by tasks.registering(Exec::class) {
+    group = "verification"
+    description = "Boots one session and proves UC-102 spawn-inject + bypass detection in a real container."
+    mustRunAfter(realDockerOnboardingTest)
+    workingDir = rootProject.projectDir
+    executable = "bash"
+    args = listOf("server/ci/real-docker-uc102-verification.sh")
+    environment("AI_SANDBOX_REAL_DOCKER_IT", System.getenv("AI_SANDBOX_REAL_DOCKER_IT") ?: "")
+    if (System.getenv("RUNNER_TEMP") != null) {
+        environment("RUNNER_TEMP", System.getenv("RUNNER_TEMP")!!)
+    }
+    if (System.getenv("AI_SANDBOX_CLAUDE_CONFIG_SEED") != null) {
+        environment("AI_SANDBOX_CLAUDE_CONFIG_SEED", System.getenv("AI_SANDBOX_CLAUDE_CONFIG_SEED")!!)
+    }
+    if (System.getenv("AI_SANDBOX_REAL_DOCKER_IT") != "1") {
+        enabled = false
+    }
+}
+
 // ── OAS generation (docs-only profile) ──────────────────────────────────────
 val generateOpenApiDocs by tasks.registering(JavaExec::class) {
     group = "documentation"
