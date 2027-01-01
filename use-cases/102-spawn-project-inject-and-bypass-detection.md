@@ -33,6 +33,9 @@ Two defects in the spawn path are fixed together because both are rooted in Clau
 - **Risk (procps as root-uid)** — `procps` must function under the container's arbitrary `997:0` uid and within the session's `/proc` view (AC8); confirm `ps`/`pgrep` are not blocked by a hidepid mount or similar.
 - **Assumption** — The running containers are `2.1.169` while `origin/main` pins `2.1.337`; both must keep working (AC6), so fixtures and matchers cover both versions rather than only the pinned one.
 
+## Verification Addendum (found during implementation)
+- **Addition (build resilience — the "December hang")** — While building the image on the server to prove this fix, a brief Wi-Fi drop froze the download inside `npm install -g @anthropic-ai/claude-code`: npm then sat on the dead socket for minutes (measured ~600 B/s) while a fresh pull of the same ~200 MB file took ~3 s. The `SandboxDockerfile` base-userland layer now wraps the Claude Code install in a hard per-attempt `timeout -k` plus a bounded retry loop (default 4 × 240 s, overridable via `NPM_INSTALL_*`, staying under the server's 1800 s build cap) that cleans the npm cache between attempts and still fails the build (`set -eu` + explicit `exit 1`) if every attempt fails. The same stall/retry limits (`--retry`, `--connect-timeout`, `--speed-limit`/`--speed-time`) were added to the curl fetches in that layer; the gitleaks download was de-piped to a temp file (the RUN shell is `/bin/sh`/dash, which has no `pipefail`, so a `curl | tar` pipe would hide a curl failure). Covered by `server/src/test/e2e/uc102-npm-install-retry-unit.sh` (retry logic against fake hang/fail npm) and `SandboxDockerfileContractTest` (construct drift guard). This was added directly during verification, outside the dev-team flow.
+
 ## Original Description
 > TITLE: Bugfix - spawned sessions are never told their project, and cannot detect bypass permissions
 >

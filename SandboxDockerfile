@@ -52,7 +52,14 @@ RUN set -eu; \
     # present on the universal glibc base — required to keep the no-capability
     # session behaviourally identical to the old Alpine one (UC-27 AC#11).
     mkdir -p -m 755 /etc/apt/keyrings; \
-    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    # UC-102 (verification addendum) — frozen-transfer resilience on the network
+    # fetches in this layer (see the npm retry note below for the "December hang").
+    # --connect-timeout bounds the handshake; --speed-limit/--speed-time abort a
+    # stalled transfer (< 1 KB/s sustained for 30 s) instead of sitting on a dead
+    # socket; --retry re-pulls on a transient failure.
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 30 \
+      https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
     chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg; \
     echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -100,9 +107,42 @@ RUN set -eu; \
     if getent passwd node >/dev/null 2>&1; then userdel node; fi; \
     if getent group node >/dev/null 2>&1; then groupdel node 2>/dev/null || true; fi; \
     useradd -u 1000 -m -d /home/claude -s /bin/bash claude; \
-    npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}; \
-    curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz" \
-       | tar -xz -C /usr/local/bin gitleaks; \
+    # UC-102 (verification addendum) — the "December hang": on a Wi-Fi host a brief
+    # network drop froze the download INSIDE `npm install` and npm then sat on the dead
+    # socket for minutes (measured ~600 B/s) while a fresh pull of the same ~200 MB took
+    # ~3 s. Wrap the install in a hard per-attempt timeout + bounded retries so a stalled
+    # transfer is KILLED and retried rather than hanging the whole build. `timeout -k`
+    # guarantees a frozen npm is really killed (SIGKILL after the grace period, not just an
+    # ignorable SIGTERM); `npm cache clean` between attempts stops a half-finished download
+    # from poisoning the next try; `set -eu` still fails the build if every attempt fails
+    # (explicit `exit 1`). Attempt count / per-attempt timeout are overridable (for the
+    # uc102-npm-install-retry-unit.sh shell test) but default to the production 4 × 240 s —
+    # worst case ~4×250 s + pauses, comfortably under the server's 1800 s build cap.
+    npm_attempts="${NPM_INSTALL_ATTEMPTS:-4}"; \
+    npm_timeout="${NPM_INSTALL_TIMEOUT:-240s}"; \
+    npm_kill="${NPM_INSTALL_KILL:-10s}"; \
+    npm_i=1; \
+    while :; do \
+      if timeout -k "$npm_kill" "$npm_timeout" \
+           npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}; then break; fi; \
+      if [ "$npm_i" -ge "$npm_attempts" ]; then \
+        echo "npm install: all $npm_attempts attempt(s) failed/timed out" >&2; exit 1; \
+      fi; \
+      echo "npm install attempt $npm_i failed/timed out; cleaning cache and retrying" >&2; \
+      npm cache clean --force >/dev/null 2>&1 || true; \
+      npm_i=$((npm_i + 1)); \
+      sleep "${NPM_INSTALL_PAUSE:-5}"; \
+    done; \
+    # UC-102 (verification addendum) — the RUN shell is /bin/sh (dash), which has no
+    # `set -o pipefail`, so the old `curl ... | tar` HID a curl failure behind tar's exit
+    # status. Download to a temp file first (curl's `-f` failure surfaces directly under
+    # `set -eu`), then extract — plus the same stall/retry limits as above.
+    curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors \
+      --connect-timeout 20 --speed-limit 1024 --speed-time 30 \
+      "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/').tar.gz" \
+      -o /tmp/gitleaks.tar.gz; \
+    tar -xz -C /usr/local/bin -f /tmp/gitleaks.tar.gz gitleaks; \
+    rm -f /tmp/gitleaks.tar.gz; \
     chmod +x /usr/local/bin/gitleaks; \
     ssh-keyscan github.com >> /etc/ssh/ssh_known_hosts; \
     mkdir -p /workspace /home/claude/.claude/skills; \
