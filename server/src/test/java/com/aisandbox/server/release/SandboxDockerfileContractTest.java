@@ -136,14 +136,34 @@ class SandboxDockerfileContractTest {
     }
 
     /**
-     * UC-102 (verification addendum — the "December hang") — the Claude Code install MUST be
-     * wrapped in a hard per-attempt {@code timeout -k} and a bounded retry loop, so a frozen Wi-Fi
-     * transfer (npm sitting on a dead socket at ~600 B/s) is killed and retried instead of hanging
-     * the whole build. The loop MUST clean the npm cache between attempts (a half-finished download
-     * must not poison the next try) and fail hard when every attempt is exhausted (the layer's
-     * {@code set -eu} + an explicit {@code exit 1}). The retry LOGIC is exercised by
-     * {@code server/src/test/e2e/uc102-npm-install-retry-unit.sh}; this is the drift guard that the
-     * Dockerfile still carries the constructs.
+     * UC-102 (verification addendum) — the base image MUST be {@code node:22-bookworm-slim}. The old
+     * {@code node:20-bookworm-slim} (npm 10.8.2) froze {@code npm install -g @anthropic-ai/claude-code}
+     * every run inside {@code docker build}; node:22 (npm 10.9.9) installs it in ~4 s, and Claude Code
+     * 2.1.337 declares {@code node >=22}. Still a single glibc/Debian (bookworm) base (UC-27). This pins
+     * the default so a regression to an older Node major turns the test red.
+     */
+    @Test
+    void dockerfile_base_image_is_node22_bookworm_slim() throws IOException {
+        String text = dockerfile();
+        assertThat(text)
+                .as("UC-102 — SandboxDockerfile MUST default BASE_IMAGE to node:22-bookworm-slim")
+                .containsPattern("(?m)^\\s*ARG\\s+BASE_IMAGE\\s*=\\s*node:22-bookworm-slim\\s*$");
+        assertThat(text)
+                .as("UC-102 — the frozen node:20 base MUST NOT be the default any more")
+                .doesNotContainPattern("(?m)^\\s*ARG\\s+BASE_IMAGE\\s*=\\s*node:20-bookworm-slim\\s*$");
+    }
+
+    /**
+     * UC-102 (verification addendum) — the primary fix for the build-time install freeze is the
+     * node:22 base (see {@link #dockerfile_base_image_is_node22_bookworm_slim()}); as a SECOND line
+     * of defence the Claude Code install MUST also be wrapped in a hard per-attempt
+     * {@code timeout -k} and a bounded retry loop. Measured: node:20-bookworm-slim (npm 10.8.2) froze
+     * the install every run inside {@code docker build} and ignored SIGTERM (needed the {@code -k}
+     * SIGKILL); node:22 (npm 10.9.9) installs in ~4 s. The loop MUST clean the npm cache between
+     * attempts (a half-finished download must not poison the next try) and fail hard when every
+     * attempt is exhausted (the layer's {@code set -eu} + an explicit {@code exit 1}). The retry
+     * LOGIC is exercised by {@code server/src/test/e2e/uc102-npm-install-retry-unit.sh}; this is the
+     * drift guard that the Dockerfile still carries the constructs.
      */
     @Test
     void dockerfile_wraps_claude_code_install_in_a_bounded_timeout_retry_loop() throws IOException {

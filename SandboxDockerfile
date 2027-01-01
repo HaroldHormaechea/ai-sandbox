@@ -12,7 +12,13 @@
 # A no-capability session is behaviourally equivalent to the old Alpine session:
 # same tools (Node + Claude Code + git/tmux/gh/ssh + ripgrep + gitleaks + rtk),
 # same non-root `claude` user at uid/gid 1000, same arbitrary-uid (group-0) recipe.
-ARG BASE_IMAGE=node:20-bookworm-slim
+# UC-102 (verification addendum) — base pinned to node:22-bookworm-slim. The old
+# node:20-bookworm-slim (npm 10.8.2) FROZE `npm install -g @anthropic-ai/claude-code`
+# every time *inside `docker build`* (see the measurements in the npm-install comment
+# below); node:22-bookworm-slim (npm 10.9.9) installs it in ~4 s, and Claude Code
+# 2.1.337 declares `node >=22` anyway. Still a single glibc/Debian (bookworm) base
+# (UC-27) — only the Node major moves, so the glibc-toolchain rationale is unchanged.
+ARG BASE_IMAGE=node:22-bookworm-slim
 FROM ${BASE_IMAGE}
 
 ENV LANG=C.UTF-8
@@ -52,8 +58,8 @@ RUN set -eu; \
     # present on the universal glibc base — required to keep the no-capability
     # session behaviourally identical to the old Alpine one (UC-27 AC#11).
     mkdir -p -m 755 /etc/apt/keyrings; \
-    # UC-102 (verification addendum) — frozen-transfer resilience on the network
-    # fetches in this layer (see the npm retry note below for the "December hang").
+    # UC-102 (verification addendum) — stalled-transfer resilience on the network
+    # fetches in this layer (defence-in-depth, same spirit as the npm retry below).
     # --connect-timeout bounds the handshake; --speed-limit/--speed-time abort a
     # stalled transfer (< 1 KB/s sustained for 30 s) instead of sitting on a dead
     # socket; --retry re-pulls on a transient failure.
@@ -107,19 +113,26 @@ RUN set -eu; \
     if getent passwd node >/dev/null 2>&1; then userdel node; fi; \
     if getent group node >/dev/null 2>&1; then groupdel node 2>/dev/null || true; fi; \
     useradd -u 1000 -m -d /home/claude -s /bin/bash claude; \
-    # UC-102 (verification addendum) — the "December hang": on a Wi-Fi host a brief
-    # network drop froze the download INSIDE `npm install` and npm then sat on the dead
-    # socket for minutes (measured ~600 B/s) while a fresh pull of the same ~200 MB took
-    # ~3 s. Wrap the install in a hard per-attempt timeout + bounded retries so a stalled
-    # transfer is KILLED and retried rather than hanging the whole build. `timeout -k`
-    # guarantees a frozen npm is really killed (SIGKILL after the grace period, not just an
-    # ignorable SIGTERM); `npm cache clean` between attempts stops a half-finished download
-    # from poisoning the next try; `set -eu` still fails the build if every attempt fails
-    # (explicit `exit 1`). Attempt count / per-attempt timeout are overridable (for the
-    # uc102-npm-install-retry-unit.sh shell test) but default to the production 4 × 240 s —
-    # worst case ~4×250 s + pauses, comfortably under the server's 1800 s build cap.
+    # UC-102 (verification addendum) — SECOND line of defence; the primary fix is the
+    # node:22 base (ARG BASE_IMAGE above). Measured on the live server with minimal
+    # builds (FROM <image>; RUN npm install -g @anthropic-ai/claude-code@2.1.337):
+    #   • node:20-bookworm-slim (npm 10.8.2) inside `docker build` FROZE every run — it
+    #     fetched the ~1 MB package metadata and never started the ~200 MB download, and
+    #     npm ignored SIGTERM (needed the -k SIGKILL). Retrying froze again at the SAME
+    #     point, so retry alone does NOT fix it.
+    #   • the same command via `docker run` on the same image worked normally (4–31 s).
+    #   • node:22-bookworm-slim (npm 10.9.9) inside `docker build` succeeded in ~4 s (2/2).
+    #   Ruled out (did NOT help on node:20): UV_USE_IO_URING=0, and `--network=host`.
+    #   The exact Node 20 / npm 10.8.2 defect is NOT identified — do not assume a cause.
+    # The timeout+retry remains as a guard against any residual transient stall: a hard
+    # per-attempt `timeout -k` (SIGKILL after the grace, since the frozen npm ignored
+    # SIGTERM), `npm cache clean` between attempts so a half-finished download can't poison
+    # the next try, and a hard build failure when every attempt fails (`set -eu` + explicit
+    # `exit 1`). Attempt count / per-attempt timeout are overridable (the
+    # uc102-npm-install-retry-unit.sh shell test drives them small) but default to 4 × 120 s
+    # — worst case ~4×130 s + pauses, comfortably under the server's 1800 s build cap.
     npm_attempts="${NPM_INSTALL_ATTEMPTS:-4}"; \
-    npm_timeout="${NPM_INSTALL_TIMEOUT:-240s}"; \
+    npm_timeout="${NPM_INSTALL_TIMEOUT:-120s}"; \
     npm_kill="${NPM_INSTALL_KILL:-10s}"; \
     npm_i=1; \
     while :; do \
@@ -215,7 +228,7 @@ RUN chgrp -R 0 /opt/ai-sandbox && chmod -R g=u /opt/ai-sandbox
 #                        helper. Always shipped (no capability gate): the host
 #                        server `docker compose exec`s it to stream the live
 #                        session's transcript JSONL to the Android structured
-#                        view. Node script — the node:20 base guarantees `node`.
+#                        view. Node script — the node:22 base guarantees `node`.
 COPY container-bin/aisandbox-emulator /usr/local/bin/aisandbox-emulator
 COPY container-bin/aisandbox-java /usr/local/bin/aisandbox-java
 COPY container-bin/aisandbox-android /usr/local/bin/aisandbox-android

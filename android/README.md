@@ -238,7 +238,7 @@ install."
   Android toolchain enabled (`sudo aisandboxctl reconfigure`) — it provisions
   exactly that SDK at spawn and ships `aisandbox-emulator` for instrumented
   tests on a headless AVD. Every session now runs on a single
-  **glibc (Debian) base** (`node:20-bookworm-slim`); under the older Alpine
+  **glibc (Debian) base** (`node:22-bookworm-slim`); under the older Alpine
   base `aapt2`/`adb`/`java` loaded fine via `gcompat`, but the emulator's QEMU
   binary did not (it needs glibc's `posix_fallocate64`, which `gcompat` does
   not export) — the glibc base is what lets the emulator run. See the repo

@@ -6,7 +6,7 @@
  *
  * These live under container-bin/ (production scope) rather than server/android
  * test trees because they exercise the Node helper, which has no home in
- * `paths.test`. They use ONLY the node:20 stdlib (`node:test` + `node:assert`)
+ * `paths.test`. They use ONLY the node:22 stdlib (`node:test` + `node:assert`)
  * already present in the sandbox base image — no new dependencies.
  *
  * Run: `node --test container-bin/`   (or `npm test` from container-bin/)

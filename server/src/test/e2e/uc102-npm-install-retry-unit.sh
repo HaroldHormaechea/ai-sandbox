@@ -2,15 +2,20 @@
 # uc102-npm-install-retry-unit.sh — UC-102 (verification addendum) plain-bash unit
 # harness for the SandboxDockerfile npm-install retry loop.
 #
-# THE BUG ("December hang", measured live): on a Wi-Fi host a brief network drop
-# froze the download inside `npm install -g @anthropic-ai/claude-code` and npm then
-# sat on the dead socket for minutes (~600 B/s) while a fresh pull of the same
-# ~200 MB took ~3 s — hanging the whole image build against the server's 1800 s cap.
+# THE BUG (measured on the live server with minimal `FROM <image>; RUN npm install -g
+# @anthropic-ai/claude-code@2.1.337` builds): node:20-bookworm-slim (npm 10.8.2) FROZE
+# the install every run *inside `docker build`* — it fetched the ~1 MB metadata and never
+# started the ~200 MB download, and npm ignored SIGTERM (needed a -k SIGKILL). The same
+# command via `docker run` worked (4–31 s). node:22-bookworm-slim (npm 10.9.9) succeeded
+# in ~4 s (2/2). Ruled out on node:20: UV_USE_IO_URING=0, --network=host, and retry alone
+# (it re-froze at the same point). The exact Node 20 / npm 10.8.2 defect is NOT identified.
 #
-# THE FIX (SandboxDockerfile): wrap the install in `timeout -k <kill> <timeout>` +
-# a bounded retry loop that cleans the npm cache between attempts and fails hard
-# (`exit 1`, honoured by the layer's `set -eu`) when every attempt fails. Count /
-# timeout / kill / pause are overridable via NPM_INSTALL_* (defaults = prod 4×240 s).
+# THE FIX: the primary fix is the node:22 base image (SandboxDockerfile ARG BASE_IMAGE).
+# The install is ALSO wrapped — as a second line of defence — in `timeout -k <kill>
+# <timeout>` + a bounded retry loop that cleans the npm cache between attempts and fails
+# hard (`exit 1`, honoured by the layer's `set -eu`) when every attempt fails. Count /
+# timeout / kill / pause are overridable via NPM_INSTALL_* (defaults = prod 4 × 120 s).
+# This test exercises that retry loop (not the base-image choice).
 #
 # THIS TEST writes a byte-faithful copy of that loop body to a standalone POSIX
 # script and runs it under `sh` (= the Dockerfile RUN shell, dash on Debian), with
