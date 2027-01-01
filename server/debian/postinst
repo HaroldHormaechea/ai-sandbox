@@ -128,6 +128,26 @@ case "$1" in
         # Purge cleanup is already covered by `rm -rf /var/lib/ai-sandbox-server`
         # in postrm. Idempotent on re-installs.
         install -d -m 0750 -o ai-sandbox-server -g ai-sandbox-server /var/lib/ai-sandbox-server/update-trigger
+        # UC-103 — the shared image-build lock (ImageBuildLock.DEFAULT_LOCK_PATH).
+        # The CLI runs as root and the server as the unprivileged ai-sandbox-server
+        # user, yet both must open+lock the SAME file (a FileLock needs the channel
+        # opened for writing). Pre-create it owned by the service user with mode
+        # 0666 so BOTH sides can open it for writing and the cross-process
+        # single-flight never silently degrades to in-process-only (AC5/A1). Only
+        # created when absent so an in-flight lock's inode is never swapped out on
+        # reinstall. Path literal MUST match ImageBuildLock.DEFAULT_LOCK_PATH.
+        #
+        # Symlink safety (fix 3): the state dir is owned by the unprivileged
+        # service user, so a symlink planted at this path could trick root's
+        # `install` into creating/truncating an arbitrary target. `[ ! -e … ]` is
+        # TRUE for a dangling symlink, so it does NOT protect us — test with
+        # `[ -L … ]` (which never follows) and refuse to write through any symlink.
+        # Create only when the path is absent AND not a symlink.
+        if [ -L /var/lib/ai-sandbox-server/image-build.lock ]; then
+            echo "ai-sandbox: refusing to pre-create image-build.lock through a symlink" >&2
+        elif [ ! -e /var/lib/ai-sandbox-server/image-build.lock ]; then
+            install -m 0666 -o ai-sandbox-server -g ai-sandbox-server /dev/null /var/lib/ai-sandbox-server/image-build.lock
+        fi
 
         # 3c. UC-94 — repair stale root-owned per-session bind-source debris and
         #     provision the server-owned DinD subuid/subgid delegation files. The
@@ -188,26 +208,21 @@ case "$1" in
             systemctl enable ai-sandbox-server.service >/dev/null 2>&1 || true
         fi
 
-        # 3b. UC-38 — versioned session-image rebuild on upgrade. On an UPGRADE
-        #     (IS_UPGRADE=1) with Docker available, refresh ai-context:latest
-        #     when its labelled version differs from the version this package
-        #     bundles. aisandboxctl reads its OWN (newly unpacked) version from
-        #     the jar manifest, so nothing is templated here. Runs BEFORE the
-        #     onboarding block so the later lazy build sees a current image and
-        #     skips (no double build). Fully guarded (AC8): the rebuild itself
-        #     always exits 0, and a `timeout`-bounded wrap + the `if`-guard keep
-        #     a hung/slow build from ever failing or wedging dpkg/apt. The
-        #     multi-minute blocking on a real rebuild is accepted (UC-38). A
-        #     fresh install (IS_UPGRADE=0) is untouched — no eager build, AC9.
-        if [ "$IS_UPGRADE" = "1" ] && command -v docker >/dev/null 2>&1; then
-            echo "ai-sandbox-server: checking the session image for staleness (upgrade)..."
-            if timeout 1800 /usr/bin/aisandboxctl onboard --rebuild-image-if-stale </dev/null; then
-                :
-            else
-                echo "ai-sandbox-server: session-image rebuild timed out or could not start;" >&2
-                echo "  rebuild later with: sudo aisandboxctl onboard --rebuild-image" >&2
-            fi
-        fi
+        # 3b. UC-103 — session-image recovery is DECOUPLED from postinst. The
+        #     former inline `timeout 1800 aisandboxctl onboard --rebuild-image-if-stale`
+        #     rebuild ran synchronously here and could exceed the updater unit's
+        #     TimeoutStartSec, leaving the package `install ok half-configured`
+        #     (AC7/AC8/AC10). It is removed: a freshly-installed server now detects
+        #     a STALE image on startup and rebuilds it in the BACKGROUND
+        #     (SandboxImageService), spawning stays available on the old image
+        #     meanwhile, with bounded retry on failure. Because the NEXT upgrade
+        #     still runs under the currently-installed updater unit, recovery MUST
+        #     be self-sufficient in the running server rather than gated on a
+        #     blocking postinst build (AC9). Postinst therefore completes in
+        #     seconds and always reaches `configured`. IS_UPGRADE (captured above)
+        #     is still used by the UC-19 Next-steps branch below; only the rebuild
+        #     gate is gone. The `--rebuild-image-if-stale` CLI flag is retained as
+        #     a manual lever (no longer invoked here).
 
         # 4. UC-17 / UC-19 — onboarding. The `config` script gathered the
         #    answers (or, under the noninteractive frontend, left the template
@@ -445,8 +460,9 @@ still hit Claude's first-run wizard. Refresh it from a terminal:
 (or `sudo aisandboxctl onboard --force --claude-config-source <dir>` for an
 unattended seed). The CLI wrapper is at /usr/bin/aisandboxctl.
 
-The session image is rebuilt automatically on upgrade when it is out of date.
-If that rebuild was deferred (Docker down at install time), refresh it with:
+If the session image is out of date, the server rebuilds it in the background
+on startup; spawning stays available on the current image meanwhile, and a
+failed rebuild is retried automatically. To force a rebuild now, run:
 
   sudo aisandboxctl onboard --rebuild-image
 

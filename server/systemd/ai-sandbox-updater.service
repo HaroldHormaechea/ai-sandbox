@@ -20,4 +20,13 @@ ExecStart=/opt/ai-sandbox-server/updater/ai-sandbox-updater.sh
 # A self-update restarts ai-sandbox-server; because this updater is its OWN unit
 # (not a child of ai-sandbox-server), it survives that restart and the oneshot
 # completes normally.
-TimeoutStartSec=600
+#
+# UC-103 — reconciled up from 600s. The former inline postinst image rebuild
+# (`timeout 1800 aisandboxctl onboard --rebuild-image-if-stale`) could exceed a
+# 600s start budget and get SIGKILLed mid-build, leaving the package
+# `install ok half-configured`. That inline rebuild is now removed (image
+# recovery moved to the running server's background rebuild), so postinst
+# completes in seconds; this generous finite budget is belt-and-suspenders for
+# any other slow postinst step (AC7). Finite, not `infinity`, so a genuinely
+# wedged updater still eventually fails rather than hanging forever.
+TimeoutStartSec=1900

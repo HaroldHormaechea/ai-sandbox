@@ -325,6 +325,32 @@ class UnitFileContractTest {
                 .isEmpty();
     }
 
+    /**
+     * UC-103 AC7 — the self-updater unit's start budget is reconciled up to
+     * {@code TimeoutStartSec=1900} so systemd no longer SIGKILLs a legitimately
+     * long {@code dpkg}/postinst run mid-flight (the failure that left the
+     * package {@code install ok half-configured}). It is a FINITE value — not
+     * {@code infinity} — so a genuinely wedged updater still eventually fails
+     * rather than hanging forever. Additive: nothing previously pinned the old
+     * 600 s value.
+     */
+    @Test
+    void updater_unit_start_timeout_is_reconciled_to_1900s() throws IOException {
+        Path updaterUnit = PROJECT_DIR.resolve("systemd").resolve("ai-sandbox-updater.service");
+        assumeTrue(
+                Files.isRegularFile(updaterUnit),
+                "updater unit not found at " + updaterUnit + " — test must run with cwd=server/");
+
+        String text = Files.readString(updaterUnit);
+        assertThat(text)
+                .as("UC-103 AC7 — the updater unit MUST set TimeoutStartSec=1900 (finite, reconciled up from 600)")
+                .containsPattern("(?m)^\\s*TimeoutStartSec\\s*=\\s*1900\\s*$");
+        assertThat(text)
+                .as("UC-103 AC7 — the start timeout MUST stay FINITE (never `infinity`) so a wedged updater "
+                        + "eventually fails")
+                .doesNotContainPattern("(?m)^\\s*TimeoutStartSec\\s*=\\s*infinity\\s*$");
+    }
+
     // ── helpers ──────────────────────────────────────────────────────
 
     /**

@@ -174,10 +174,68 @@ public record ServerProperties(
         public int imageBuildTimeoutSeconds() {
             return IMAGE_BUILD_TIMEOUT_SECONDS_DEFAULT;
         }
+
+        /**
+         * UC-103 — number of FAST (exponential-backoff) background stale-rebuild
+         * attempts per JVM run ({@code SandboxImageService}) before the retry
+         * cadence drops to the slow fixed interval
+         * {@link #imageStaleRebuildSlowIntervalSeconds()}. The server NEVER
+         * permanently gives up while it runs (and never tight-loops — AC4c): after
+         * these quick attempts it keeps retrying slowly, so even a prolonged
+         * outage self-heals without waiting for a restart. Like
+         * {@link #imageBuildTimeoutSeconds()} this is a defaulted accessor, not a
+         * new YAML-bound field, so existing {@code config.yaml},
+         * {@code sample-config.yaml}, and QA fixtures bind unchanged.
+         */
+        public int imageStaleRebuildMaxAttempts() {
+            return IMAGE_STALE_REBUILD_MAX_ATTEMPTS_DEFAULT;
+        }
+
+        /**
+         * UC-103 — delay (seconds) before the FIRST stale-rebuild retry; doubled
+         * per subsequent attempt and capped at
+         * {@link #imageStaleRebuildMaxBackoffSeconds()}. Defaulted accessor — see
+         * {@link #imageStaleRebuildMaxAttempts()}.
+         */
+        public int imageStaleRebuildInitialBackoffSeconds() {
+            return IMAGE_STALE_REBUILD_INITIAL_BACKOFF_SECONDS_DEFAULT;
+        }
+
+        /**
+         * UC-103 — upper bound (seconds) on the exponential stale-rebuild retry
+         * backoff. Defaulted accessor — see {@link #imageStaleRebuildMaxAttempts()}.
+         */
+        public int imageStaleRebuildMaxBackoffSeconds() {
+            return IMAGE_STALE_REBUILD_MAX_BACKOFF_SECONDS_DEFAULT;
+        }
+
+        /**
+         * UC-103 — fixed interval (seconds) between background stale-rebuild
+         * attempts AFTER the initial {@link #imageStaleRebuildMaxAttempts()} fast
+         * attempts are exhausted. The server keeps retrying at this slow cadence
+         * for as long as it runs rather than giving up, so a long network outage
+         * cannot leave the session image stale until a manual restart. Defaulted
+         * accessor — see {@link #imageStaleRebuildMaxAttempts()}.
+         */
+        public int imageStaleRebuildSlowIntervalSeconds() {
+            return IMAGE_STALE_REBUILD_SLOW_INTERVAL_SECONDS_DEFAULT;
+        }
     }
 
     /** UC-77 default warm-build timeout (30&nbsp;min) — see {@link Limits#imageBuildTimeoutSeconds()}. */
     public static final int IMAGE_BUILD_TIMEOUT_SECONDS_DEFAULT = 1800;
+
+    /** UC-103 default max background stale-rebuild attempts per JVM run. */
+    public static final int IMAGE_STALE_REBUILD_MAX_ATTEMPTS_DEFAULT = 5;
+
+    /** UC-103 default initial stale-rebuild retry backoff (60&nbsp;s). */
+    public static final int IMAGE_STALE_REBUILD_INITIAL_BACKOFF_SECONDS_DEFAULT = 60;
+
+    /** UC-103 default max stale-rebuild retry backoff (30&nbsp;min). */
+    public static final int IMAGE_STALE_REBUILD_MAX_BACKOFF_SECONDS_DEFAULT = 1800;
+
+    /** UC-103 default slow fixed stale-rebuild retry interval after the fast attempts (6&nbsp;h). */
+    public static final int IMAGE_STALE_REBUILD_SLOW_INTERVAL_SECONDS_DEFAULT = 21600;
 
     public record Audit(@NotNull Path file, @Min(1) int retentionDays) {}
 

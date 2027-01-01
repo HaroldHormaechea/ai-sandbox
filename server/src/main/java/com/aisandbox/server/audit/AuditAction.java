@@ -48,6 +48,11 @@ public enum AuditAction {
     // ran. Payload carries {image, durationMs[, error]}; result is ok / fail.
     // Distinguishes a long "warming up" build from a hard session spawn_failed.
     SANDBOX_IMAGE_WARM,
+    // UC-103 — a background rebuild triggered because the present image was STALE.
+    // Payload carries {image, attempt[, durationMs, nextAttempt, delaySeconds, error]};
+    // result is ok / fail / retry_scheduled / skipped_locked. Distinct from the
+    // UC-77 cold warm (SANDBOX_IMAGE_WARM) and from a hard SESSION_SPAWN failure.
+    SANDBOX_IMAGE_STALE_REBUILD,
     HEALTHZ_FAIL,
     // UC-84 — the Android client asked the server to check GitHub for a newer
     // server-v* release (GET /v1/server/update/check). Payload carries
