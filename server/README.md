@@ -264,15 +264,26 @@ build error), `2` misuse (e.g. both flags).
 sudo aisandboxctl onboard --rebuild-image
 ```
 
-**Automatic rebuild on `.deb` upgrade.** On an upgrade (not a fresh install),
-`postinst` rebuilds the image **synchronously** when the installed image is
-absent or its labelled version differs from the version the new package bundles;
-an already-current image is left untouched. Because the rebuild runs inside
-`postinst configure`, an upgrade on a host with Docker running blocks `apt`/`dpkg`
-for the build duration (multi-minute — accepted). It is fully guarded: if Docker
-is down or the build fails, the upgrade still **succeeds** (exit 0) and prints a
-deferred hint to run `sudo aisandboxctl onboard --rebuild-image` later. A fresh
-install is unchanged — no eager image build in a non-interactive `postinst`.
+**Background rebuild on start when stale (UC-103).** Image recovery is **not**
+gated on `postinst`. When the server starts and finds the image present but
+**stale**, it rebuilds `ai-context:latest` **in the background** — session
+spawning stays available on the **old** image meanwhile (no 503, no blocking
+wait), and once the rebuild completes new spawns pick up the fresh image while
+already-running sessions are untouched. A **failed** background rebuild leaves
+the old image usable, is audited distinctly (`sandbox_image_stale_rebuild`), and
+is retried with bounded exponential backoff (it never busy-loops and never gives
+up after a single failure; the next server start re-detects stale and starts
+over). At most one build runs at a time across processes: the background
+rebuild, the cold *absent*-image build, and the CLI `onboard --rebuild-image[-if-stale]`
+rebuild all coordinate through a shared OS file lock. An **absent** (not merely
+stale) image is still built on first need exactly as before.
+
+Because of this, a `.deb` **upgrade no longer blocks `apt`/`dpkg` on a
+synchronous `postinst` image build** — `postinst` completes in seconds and can
+never leave the package `half-configured`, even if an earlier self-update was
+interrupted mid-build. The freshly-installed server detects the stale image on
+its next start and rebuilds it with no manual intervention. `onboard
+--rebuild-image` remains the manual lever to force a rebuild now.
 
 ## Session uid alignment
 

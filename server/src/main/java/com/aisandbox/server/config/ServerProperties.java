@@ -174,10 +174,51 @@ public record ServerProperties(
         public int imageBuildTimeoutSeconds() {
             return IMAGE_BUILD_TIMEOUT_SECONDS_DEFAULT;
         }
+
+        /**
+         * UC-103 — maximum number of background stale-rebuild attempts per JVM
+         * run ({@code SandboxImageService}). After this many failures the server
+         * stops retrying for the life of the process (no tight loop, no permanent
+         * give-up after a single failure — AC4c); the next server start
+         * re-detects STALE and starts a fresh attempt chain. Like
+         * {@link #imageBuildTimeoutSeconds()} this is a defaulted accessor, not a
+         * new YAML-bound field, so existing {@code config.yaml},
+         * {@code sample-config.yaml}, and QA fixtures bind unchanged.
+         */
+        public int imageStaleRebuildMaxAttempts() {
+            return IMAGE_STALE_REBUILD_MAX_ATTEMPTS_DEFAULT;
+        }
+
+        /**
+         * UC-103 — delay (seconds) before the FIRST stale-rebuild retry; doubled
+         * per subsequent attempt and capped at
+         * {@link #imageStaleRebuildMaxBackoffSeconds()}. Defaulted accessor — see
+         * {@link #imageStaleRebuildMaxAttempts()}.
+         */
+        public int imageStaleRebuildInitialBackoffSeconds() {
+            return IMAGE_STALE_REBUILD_INITIAL_BACKOFF_SECONDS_DEFAULT;
+        }
+
+        /**
+         * UC-103 — upper bound (seconds) on the exponential stale-rebuild retry
+         * backoff. Defaulted accessor — see {@link #imageStaleRebuildMaxAttempts()}.
+         */
+        public int imageStaleRebuildMaxBackoffSeconds() {
+            return IMAGE_STALE_REBUILD_MAX_BACKOFF_SECONDS_DEFAULT;
+        }
     }
 
     /** UC-77 default warm-build timeout (30&nbsp;min) — see {@link Limits#imageBuildTimeoutSeconds()}. */
     public static final int IMAGE_BUILD_TIMEOUT_SECONDS_DEFAULT = 1800;
+
+    /** UC-103 default max background stale-rebuild attempts per JVM run. */
+    public static final int IMAGE_STALE_REBUILD_MAX_ATTEMPTS_DEFAULT = 5;
+
+    /** UC-103 default initial stale-rebuild retry backoff (60&nbsp;s). */
+    public static final int IMAGE_STALE_REBUILD_INITIAL_BACKOFF_SECONDS_DEFAULT = 60;
+
+    /** UC-103 default max stale-rebuild retry backoff (30&nbsp;min). */
+    public static final int IMAGE_STALE_REBUILD_MAX_BACKOFF_SECONDS_DEFAULT = 1800;
 
     public record Audit(@NotNull Path file, @Min(1) int retentionDays) {}
 
