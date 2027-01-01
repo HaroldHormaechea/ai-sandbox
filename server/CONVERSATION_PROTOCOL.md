@@ -80,7 +80,7 @@ subagent/teammate lines), and `source` (`main` | `subagent:<agentId>`).
 `tool_use` → `tool-use` (internal noise summarized, not dumped).
 
 **UC-50 — live pane-delivered pending prompt (`pending-question` / `pending-clear`).**
-On claude `2.1.169` the blocking assistant turn that carries the `AskUserQuestion`
+On claude `2.1.337` the blocking assistant turn that carries the `AskUserQuestion`
 / `ExitPlanMode` `tool_use` is **buffered in memory until the answer is produced**
 — it is never written to the transcript while the session blocks (verified at the
 byte level: the transcript ends with a newline at the user prompt). So the UC-40
@@ -102,7 +102,7 @@ the sessions-list "?" into the conversation channel:
   the single inline bubble and there is no double-render (AC5 dedupe). A per-turn
   `transcriptPromptThisTurn` guard suppresses the pane frame if a transcript
   `question`/`plan-approval` already fired this turn (transcript wins). On
-  `2.1.169` only the pane path fires.
+  `2.1.337` only the pane path fires.
 - **`answerable`** is decided server-side (never inferred client-side):
   `answerable = "plan".equals(kind) || allQuestionsHaveOptions(questions)`
   (`ConversationEventMapper#answerable`). Plan approval and a single question
@@ -148,7 +148,7 @@ existing paged sheet (no new frames; the `pending-question` shape is unchanged).
   for the ordinary wizard.
 
   > Keystroke walks are pinned to `InputInjectionService.PINNED_CLAUDE_VERSION`
-  > (`2.1.169`); the UC-55 nav-only walk was verified against the live wizard
+  > (`2.1.337`); the UC-55 nav-only walk was verified against the live wizard
   > (Phase-0 spike) — `Right`/`Left` navigate tabs for reading without committing.
 
 **UC-41 — collapsed tool bubbles + on-demand detail.** The client renders one
@@ -346,7 +346,7 @@ so they cannot drift on a Claude TUI version bump.
 
 **Verified TUI keystroke model (multi-question wizard).** The runtime interaction
 model is unknowable from source, so it was driven live against Claude Code
-**2.1.169** (the pinned build — `InputInjectionService.PINNED_CLAUDE_VERSION`)
+**2.1.337** (the pinned build — `InputInjectionService.PINNED_CLAUDE_VERSION`)
 through real `AskUserQuestion` asks, confirming each answer verbatim in the
 session-transcript `tool_result`:
 
@@ -471,7 +471,7 @@ tagged `source: subagent:<agentId>` (complementing the per-line `isSidechain`).
 ## Input injection — keystroke mapping (centralized, version-pinned)
 
 All mapping lives in `InputInjectionService`, pinned to Claude Code
-**2.1.169** (`InputInjectionService.PINNED_CLAUDE_VERSION`). Only well-defined
+**2.1.337** (`InputInjectionService.PINNED_CLAUDE_VERSION`). Only well-defined
 cases are mapped; everything else relies on long-press→tmux (AC24).
 
 ### Claude Code version pin & bump policy (UC-97)

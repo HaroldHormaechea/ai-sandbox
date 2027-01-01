@@ -57,7 +57,7 @@ public class InputInjectionService {
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
     /** The Claude Code TUI build these keystroke mappings were verified against. */
-    public static final String PINNED_CLAUDE_VERSION = "2.1.169";
+    public static final String PINNED_CLAUDE_VERSION = "2.1.337";
 
     /**
      * UC-98 (Bug 1) — the pane substring that marks Claude's interactive input prompt box as
@@ -310,7 +310,7 @@ public class InputInjectionService {
      *       "Type something" and pressing {@code Enter} DECLINES the whole ask, so
      *       the text is always typed before the {@code Enter}.</li>
      *   <li><b>multiSelect free-text "Other"</b> (UC-44, verified live against
-     *       2.1.169): at the "Type something" row type the literal, {@code Enter}
+     *       2.1.337): at the "Type something" row type the literal, {@code Enter}
      *       (commits the typed text as a custom option — the on-type checkmark is
      *       only a non-committed preview that is otherwise DROPPED), {@code Space}
      *       (selects it). Because the cursor then sits on that row, {@code Tab}
@@ -372,7 +372,7 @@ public class InputInjectionService {
             // listed options) inject the free text instead of a bare Space (UC-44).
             for (int p = 0; p < Math.max(optionCount, 1); p++) {
                 if (freeTextChosen && p == otherIndex) {
-                    // UC-44 — multiSelect + "Other", verified live against Claude 2.1.169:
+                    // UC-44 — multiSelect + "Other", verified live against Claude 2.1.337:
                     //   1. type the literal INLINE — it shows as a checked PREVIEW, but the preview
                     //      is NOT yet a committed selection (the UC-43 silent-drop: typing then
                     //      navigating away dropped the text);

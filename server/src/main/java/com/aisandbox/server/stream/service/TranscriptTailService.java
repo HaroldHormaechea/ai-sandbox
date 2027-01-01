@@ -116,7 +116,7 @@ public class TranscriptTailService {
      * {@code __ctrl__\tpending-question\t<json>} (the structured prompt payload
      * {@code {kind,questions,plan,key}}) and {@code __ctrl__\tpending-clear\t<key>}
      * (the promptKey that just left the pane). The helper emits these from the
-     * VISIBLE pane because claude 2.1.169 never writes the blocking assistant turn
+     * VISIBLE pane because claude 2.1.337 never writes the blocking assistant turn
      * to the transcript, so the transcript-tail path cannot see a pending
      * {@code AskUserQuestion}/{@code ExitPlanMode} (UC-50 root cause).
      */

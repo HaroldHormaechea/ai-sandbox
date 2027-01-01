@@ -1,0 +1,63 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Opus 5.5 · Claude Max
+ ▝▝   ▝▝   /tmp/uc97-recapture/proj
+
+  Fable 5.2 is here for your longest and toughest coding tasks. It draws down usage faster than Opus 5.5. Switch with /model.
+
+❯ Use the AskUserQuestion tool to ask me TWO questions at once in a single call. Question one: use the exact short header label "Favorite color" and ask
+  which color I prefer, options Red and Blue. Question two: use the exact short header label "Favorite size" and ask which size I prefer, options Small
+  and Large. Use those exact header labels. Ask both together now.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+←  ☐ Favorite color  ☐ Favorite size  ✔ Submit  →
+
+Which color do you prefer?
+
+❯ 1. Red
+     The color red.
+  2. Blue
+     The color blue.
+  3. Type something.
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

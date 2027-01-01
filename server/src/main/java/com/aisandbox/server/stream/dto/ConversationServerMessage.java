@@ -223,7 +223,7 @@ public sealed interface ConversationServerMessage
     /**
      * UC-50 — a LIVE, pane-derived pending prompt delivered while the session is
      * still blocked, for the case the transcript carries NOTHING for the blocking
-     * turn (claude 2.1.169 buffers the assistant {@code AskUserQuestion}/{@code
+     * turn (claude 2.1.337 buffers the assistant {@code AskUserQuestion}/{@code
      * ExitPlanMode} turn in memory until the answer, so the UC-40 residual
      * idle-flush has nothing to flush — UC-50 root cause). Unlike {@link Question}/
      * {@link PlanApproval} (transcript {@code tool_use} frames that ALSO add the
