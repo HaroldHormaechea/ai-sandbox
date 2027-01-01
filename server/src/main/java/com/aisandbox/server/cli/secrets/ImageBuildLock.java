@@ -6,6 +6,7 @@ import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
@@ -52,13 +53,21 @@ import org.slf4j.LoggerFactory;
  * <p><b>Cross-user shareability (A1).</b> The CLI runs as {@code root}; the
  * server runs as the unprivileged {@code ai-sandbox-server} user. A
  * {@link FileLock} requires the channel to be opened for writing, so the lock
- * file must be writable by whichever user opens it. This helper creates the
- * file world-read-write and best-effort widens an already-existing file's
- * permissions to {@code rw-rw-rw-}, so a file created by one uid (e.g. root,
- * restrictive umask) is still lockable by the other side rather than silently
- * falling to the {@link Mode#DEGRADED} in-process-only path. Packaging
- * ({@code server/debian/postinst}) additionally pre-creates the file owned by
- * the service user with mode {@code 0666} as belt-and-suspenders.
+ * file must be writable by whichever user opens it. When the file is absent this
+ * helper creates it world-read-write ({@code rw-rw-rw-}, forced past a
+ * restrictive umask) — the ONLY file it ever chmods is one it just created —
+ * and packaging ({@code server/debian/postinst}) pre-creates it {@code 0666}
+ * owned by the service user. A file that already exists is used as-is and is
+ * <em>never</em> chmodded.
+ *
+ * <p><b>Symlink safety.</b> The lock lives in a directory owned by the
+ * unprivileged service user, while the CLI opens it as {@code root}. The helper
+ * therefore never follows a symlink: it only chmods a file it just created
+ * itself (atomic {@code O_EXCL} create, which refuses a pre-existing symlink),
+ * it refuses a path that is already a symlink (degrading instead), and it opens
+ * the channel with {@link LinkOption#NOFOLLOW_LINKS}. This closes the vector
+ * where a planted symlink could aim a root {@code chmod}/open at an arbitrary
+ * target.
  *
  * <p><b>Stale-lock recovery.</b> An OS advisory {@link FileLock} is released by
  * the kernel when the holding process dies, so a server/CLI killed mid-build
@@ -243,9 +252,24 @@ public final class ImageBuildLock {
                 LOG.warn("image-build lock: state dir {} absent; proceeding WITHOUT a cross-process lock", parent);
                 return null;
             }
+            if (Files.isSymbolicLink(lockPath)) {
+                // Never follow a symlink (the state dir is service-user-owned, so
+                // a planted symlink could aim root at an arbitrary target).
+                LOG.warn(
+                        "image-build lock: {} is a symlink; refusing to follow it; "
+                                + "proceeding WITHOUT a cross-process lock",
+                        lockPath);
+                return null;
+            }
             ensureShareable(lockPath);
+            // NOFOLLOW_LINKS closes the TOCTOU: if the path became a symlink after
+            // the check above, the open fails (and we degrade) rather than follow it.
             return FileChannel.open(
-                    lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.READ);
+                    lockPath,
+                    StandardOpenOption.CREATE,
+                    StandardOpenOption.WRITE,
+                    StandardOpenOption.READ,
+                    LinkOption.NOFOLLOW_LINKS);
         } catch (IOException e) {
             LOG.warn(
                     "image-build lock: cannot open {} ({}); proceeding WITHOUT a cross-process lock",
@@ -256,38 +280,49 @@ public final class ImageBuildLock {
     }
 
     /**
-     * Create the lock file world-read-write if absent, and best-effort widen an
-     * already-existing file to {@code rw-rw-rw-} so the other uid can open it
-     * for locking (A1). All failures are non-fatal: if the file still cannot be
-     * opened for writing, {@link #openChannel} degrades gracefully.
+     * Create the lock file world-read-write ({@code rw-rw-rw-}) if it is absent,
+     * so the other uid can open it for locking (A1). A file that already exists
+     * is left exactly as-is — we NEVER chmod a pre-existing path, because
+     * {@link Files#setPosixFilePermissions} follows symlinks and a root
+     * {@code chmod} through a service-user-planted symlink would expose an
+     * arbitrary target. The atomic create below uses {@code O_EXCL} semantics,
+     * which refuse a pre-existing symlink, so the only file this method ever
+     * chmods is one it just created itself. Cross-user shareability for a
+     * pre-existing file is provided by the packaging {@code 0666} pre-create, not
+     * by widening here. All failures are non-fatal: if the file cannot be opened
+     * for writing afterwards, {@link #openChannel} degrades gracefully.
      */
     private static void ensureShareable(Path lockPath) {
         try {
-            if (Files.notExists(lockPath)) {
-                try {
-                    Files.createFile(lockPath, PosixFilePermissions.asFileAttribute(SHARED_PERMS));
-                } catch (FileAlreadyExistsException race) {
-                    // Another process created it first — fine.
-                } catch (UnsupportedOperationException nonPosix) {
-                    Files.createFile(lockPath);
-                }
-            }
-            // Widen perms even if it already existed (e.g. root created it 0644
-            // under a restrictive umask): without this the unprivileged server
-            // would fail to open it for writing and the lock would silently
-            // degrade to in-process only (A1). Only the file's owner (or root)
-            // may chmod it; a non-owner failure is expected and non-fatal.
+            Files.createFile(lockPath, PosixFilePermissions.asFileAttribute(SHARED_PERMS));
+            // We just created it (atomic O_EXCL — never through a symlink), so it
+            // is a regular file we own: force the shared mode past a restrictive
+            // umask. This is the ONLY path that chmods; a pre-existing file is
+            // never chmodded (that would follow a possibly-planted symlink).
             try {
                 Files.setPosixFilePermissions(lockPath, SHARED_PERMS);
-            } catch (UnsupportedOperationException | IOException widenFailed) {
-                LOG.debug("image-build lock: could not widen perms on {} ({})", lockPath, widenFailed.toString());
+            } catch (UnsupportedOperationException | IOException setFailed) {
+                LOG.debug(
+                        "image-build lock: could not set perms on freshly-created {} ({})",
+                        lockPath,
+                        setFailed.toString());
             }
-        } catch (FileAlreadyExistsException race) {
-            // fine
+        } catch (FileAlreadyExistsException exists) {
+            // Pre-existing (a regular file — openChannel already rejected a
+            // symlink). Use it as-is; never chmod it (symlink-follow vector).
+        } catch (UnsupportedOperationException nonPosix) {
+            // Non-POSIX FS (some CI temp dirs): best-effort create without a mode.
+            try {
+                Files.createFile(lockPath);
+            } catch (FileAlreadyExistsException race) {
+                // fine
+            } catch (IOException e) {
+                LOG.debug("image-build lock: non-POSIX create of {} failed ({})", lockPath, e.toString());
+            }
         } catch (IOException e) {
-            // Creation failed — let openChannel's CREATE try; if that also fails
-            // it degrades. Never throw out of the lock helper.
-            LOG.debug("image-build lock: ensureShareable on {} failed ({})", lockPath, e.toString());
+            // Create failed — openChannel's CREATE will try; if that also fails it
+            // degrades. Never throw out of the lock helper.
+            LOG.debug("image-build lock: ensureShareable create on {} failed ({})", lockPath, e.toString());
         }
     }
 

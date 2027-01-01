@@ -57,7 +57,9 @@ import org.springframework.stereotype.Service;
  * image — AC2), and a rebuild runs off-thread (AC1) under a cross-process
  * {@link ImageBuildLock} (AC5) so it never double-builds with the CLI. A
  * <em>failed</em> stale rebuild leaves the old image usable (never {@code FAILED}
- * — AC4a) and is retried with bounded exponential backoff (AC4c). Stale-rebuild
+ * — AC4a) and is retried — fast exponential backoff first, then a slow fixed
+ * interval indefinitely while the server runs, so it never busy-loops and never
+ * permanently gives up (AC4c). Stale-rebuild
  * health lives in {@link #staleRebuildStatus} — a field <em>separate</em> from
  * the gate's {@link #state} — precisely because a stale-rebuild failure must not
  * 503 the spawn gate.
@@ -85,8 +87,11 @@ public class SandboxImageService {
     /**
      * UC-103 — in-process single-flight guard for the background stale rebuild,
      * so repeated {@link #warm()} calls in one JVM never stack rebuild chains.
-     * Held for the whole attempt chain (initial attempt + scheduled retries) and
-     * cleared when the chain ends (success, max attempts, or skipped-locked).
+     * Held for the whole attempt chain (initial attempt, scheduled retries, and
+     * contention re-checks) and cleared only when the chain ENDS — i.e. the image
+     * became current (this JVM rebuilt it, or another process did). The chain
+     * never ends on failure alone: it keeps retrying (fast then slow) for as long
+     * as the JVM runs.
      */
     private final AtomicBoolean staleRebuildInFlight = new AtomicBoolean(false);
 
@@ -131,7 +136,11 @@ public class SandboxImageService {
         SUCCEEDED,
         /** The most recent attempt failed (a retry may be scheduled). */
         FAILED,
-        /** Skipped because another build already held the cross-process lock. */
+        /**
+         * The most recent check found another build holding the cross-process
+         * lock; the build was skipped and a re-check was scheduled. NOT terminal —
+         * the chain continues, so a failed/killed peer build is still recovered.
+         */
         SKIPPED_LOCKED
     }
 
@@ -327,27 +336,51 @@ public class SandboxImageService {
 
     /**
      * Run one background stale-rebuild attempt. Acquires the shared
-     * {@link ImageBuildLock} non-blocking: if another build already holds it,
-     * skip (someone else is producing a current image anyway — AC5/A2); on
-     * success the image is relabelled current and state stays {@code READY}; on
-     * failure the old image is left usable (never {@code FAILED} — AC4a) and a
-     * bounded retry is scheduled (AC4c).
+     * {@link ImageBuildLock} non-blocking, then:
      *
-     * <p>A2 — because the OS advisory lock releases on process death and the
-     * image stays classified STALE until a build actually completes and
-     * relabels it, a server restart mid-rebuild simply re-detects STALE on the
-     * next start and retriggers this; a non-blocking {@code tryAcquire} means an
-     * orphaned still-running build can never wedge the next attempt.
+     * <ul>
+     *   <li><b>Contended</b> — another LIVE process currently holds the lock (the
+     *       CLI {@code onboard --rebuild-image}, or the server's cold build). We
+     *       do NOT end the chain: that other build might still fail or its process
+     *       be killed, and giving up here would leave the image stale until the
+     *       next server restart — exactly the bug UC-103 fixes. Instead we audit
+     *       {@code skipped_locked} and schedule another re-check <em>without</em>
+     *       consuming a retry attempt (fix&nbsp;1).</li>
+     *   <li><b>Acquired / degraded</b> — we may build, but first we re-classify
+     *       the image under the lock. If another process already produced a
+     *       CURRENT image we finish WITHOUT rebuilding (audit
+     *       {@code already_current}), so a peer's successful build is never
+     *       pointlessly repeated (fix&nbsp;1). Otherwise we rebuild; on success the
+     *       image is relabelled current and {@link #state} stays {@code READY}
+     *       (AC3), audited {@code ok}.</li>
+     * </ul>
+     *
+     * <p>A failed rebuild leaves the old image usable (never {@code FAILED} —
+     * AC4a) and schedules the next attempt (AC4c); see
+     * {@link #scheduleStaleRebuildRetry}.
+     *
+     * <p>A2 — an OS advisory {@link ImageBuildLock} is released by the kernel when
+     * the holding process dies, so a build left behind by a <em>dead</em> JVM does
+     * NOT hold the lock: the next start's non-blocking {@code tryAcquire} simply
+     * succeeds. And because the image stays classified STALE until a build
+     * actually completes and relabels it, a server restart mid-rebuild just
+     * re-detects STALE on the next start and retriggers this.
      */
     private void runStaleRebuild(String version, int attempt) {
         long startNanos = System.nanoTime();
         try (ImageBuildLock.Handle handle = ImageBuildLock.tryAcquire(lockPath)) {
             if (handle.contended()) {
-                // Another build (CLI rebuild, or a still-running build from a dead
-                // JVM) holds the lock — it will leave a current image; skip.
+                // A LIVE process holds the lock (a dead JVM's FileLock is released
+                // by the kernel, so contention is never a ghost of a dead build).
+                // Re-check later instead of ending the chain, and do NOT burn a
+                // retry attempt — contention is not a failure.
+                long recheck = contentionRecheckSeconds();
                 LOG.info(
-                        "Sandbox image {} stale rebuild skipped — another build holds the lock",
-                        EnsureSandboxImage.IMAGE_TAG);
+                        "Sandbox image {} stale rebuild: another build holds the lock; re-checking in {}s "
+                                + "(attempt {} unchanged)",
+                        EnsureSandboxImage.IMAGE_TAG,
+                        recheck,
+                        attempt);
                 staleRebuildStatus = StaleRebuildStatus.SKIPPED_LOCKED;
                 audit.logEvent(
                         AuditAction.SANDBOX_IMAGE_STALE_REBUILD,
@@ -356,10 +389,32 @@ public class SandboxImageService {
                         EnsureSandboxImage.IMAGE_TAG,
                         "attempt",
                         attempt);
+                // Keep the in-flight guard held; continue the SAME attempt later.
+                delayedRunner().schedule(() -> runStaleRebuild(version, attempt), recheck, TimeUnit.SECONDS);
+                return;
+            }
+            // ACQUIRED or DEGRADED (in-process guard only). Re-classify under the
+            // lock: another process may have just completed a successful build, in
+            // which case we must NOT rebuild an already-current image (fix 1).
+            if (classifyImage(version) == Staleness.CURRENT) {
+                long ms = (System.nanoTime() - startNanos) / 1_000_000L;
+                LOG.info(
+                        "Sandbox image {} is already current under the build lock — another build completed it; "
+                                + "skipping the rebuild",
+                        EnsureSandboxImage.IMAGE_TAG);
+                staleRebuildStatus = StaleRebuildStatus.SUCCEEDED;
+                audit.logEvent(
+                        AuditAction.SANDBOX_IMAGE_STALE_REBUILD,
+                        "already_current",
+                        "image",
+                        EnsureSandboxImage.IMAGE_TAG,
+                        "durationMs",
+                        ms,
+                        "attempt",
+                        attempt);
                 staleRebuildInFlight.set(false);
                 return;
             }
-            // ACQUIRED or DEGRADED (lock infra unavailable → in-process guard only): build.
             staleRebuildStatus = StaleRebuildStatus.IN_PROGRESS;
             buildImage(version);
             long ms = (System.nanoTime() - startNanos) / 1_000_000L;
@@ -379,67 +434,63 @@ public class SandboxImageService {
             // AC4 — the old image is still present and usable (we never removed
             // it); do NOT set the gate FAILED (that would 503 spawning, AC4a).
             long ms = (System.nanoTime() - startNanos) / 1_000_000L;
-            LOG.warn(
-                    "Sandbox image {} stale rebuild attempt {} failed after {} ms: {}",
-                    EnsureSandboxImage.IMAGE_TAG,
-                    attempt,
-                    ms,
-                    e.toString());
             staleRebuildStatus = StaleRebuildStatus.FAILED;
-            audit.logEvent(
-                    AuditAction.SANDBOX_IMAGE_STALE_REBUILD,
-                    "fail",
-                    "image",
-                    EnsureSandboxImage.IMAGE_TAG,
-                    "durationMs",
-                    ms,
-                    "attempt",
-                    attempt,
-                    "error",
-                    e.getClass().getSimpleName());
-            scheduleStaleRebuildRetry(version, attempt);
+            scheduleStaleRebuildRetry(version, attempt, ms, e);
         }
     }
 
     /**
-     * AC4c — schedule the next stale-rebuild attempt with exponential backoff
-     * (initial × 2^(attempt-1), capped), up to
-     * {@link ServerProperties.Limits#imageStaleRebuildMaxAttempts()} attempts per
-     * JVM run. No tight loop, and no permanent give-up after a single failure;
-     * once the cap is hit the chain stops for this JVM run (the next server start
-     * re-detects STALE and starts over).
+     * AC4c / fix 2 — schedule the next stale-rebuild attempt. The server NEVER
+     * permanently gives up while it runs: the first
+     * {@link ServerProperties.Limits#imageStaleRebuildMaxAttempts()} attempts use
+     * exponential backoff (fast self-heal for a transient blip), after which the
+     * cadence drops to the slow fixed
+     * {@link ServerProperties.Limits#imageStaleRebuildSlowIntervalSeconds()}
+     * interval and keeps retrying indefinitely, so a prolonged outage still heals
+     * without a restart (no tight loop either). Exactly ONE audit entry is emitted
+     * per attempt — this {@code fail} record, which also carries the next-attempt
+     * schedule.
      */
-    private void scheduleStaleRebuildRetry(String version, int attempt) {
-        int maxAttempts = props.limits().imageStaleRebuildMaxAttempts();
-        if (attempt >= maxAttempts) {
-            LOG.warn(
-                    "Sandbox image {} stale rebuild giving up after {} attempt(s) this JVM run; "
-                            + "the next server start will re-detect STALE and retry",
-                    EnsureSandboxImage.IMAGE_TAG,
-                    attempt);
-            staleRebuildInFlight.set(false);
-            return;
-        }
+    private void scheduleStaleRebuildRetry(String version, int attempt, long ms, Exception error) {
+        int fastAttempts = props.limits().imageStaleRebuildMaxAttempts();
         int nextAttempt = attempt + 1;
-        long delaySeconds = backoffSeconds(attempt);
-        LOG.info(
-                "Sandbox image {} stale rebuild scheduling attempt {} in {}s",
+        long delaySeconds;
+        String phase;
+        if (attempt < fastAttempts) {
+            delaySeconds = backoffSeconds(attempt);
+            phase = "fast";
+        } else {
+            delaySeconds = props.limits().imageStaleRebuildSlowIntervalSeconds();
+            phase = "slow";
+        }
+        LOG.warn(
+                "Sandbox image {} stale rebuild attempt {} failed after {} ms: {}; scheduling attempt {} in {}s ({})",
                 EnsureSandboxImage.IMAGE_TAG,
+                attempt,
+                ms,
+                error.toString(),
                 nextAttempt,
-                delaySeconds);
+                delaySeconds,
+                phase);
+        // One audit entry per attempt (fix 2): the fail record carries the schedule.
         audit.logEvent(
                 AuditAction.SANDBOX_IMAGE_STALE_REBUILD,
-                "retry_scheduled",
+                "fail",
                 "image",
                 EnsureSandboxImage.IMAGE_TAG,
+                "durationMs",
+                ms,
                 "attempt",
                 attempt,
+                "error",
+                error.getClass().getSimpleName(),
                 "nextAttempt",
                 nextAttempt,
                 "delaySeconds",
-                delaySeconds);
-        // The in-flight guard stays held across the scheduled gap so no second
-        // chain starts; the retry continues the same chain.
+                delaySeconds,
+                "phase",
+                phase);
+        // The in-flight guard stays held across the gap; the chain continues.
         delayedRunner().schedule(() -> runStaleRebuild(version, nextAttempt), delaySeconds, TimeUnit.SECONDS);
     }
 
@@ -453,6 +504,15 @@ public class SandboxImageService {
             return cap;
         }
         return scaled;
+    }
+
+    /**
+     * Fix 1 — delay before re-checking the image after the shared lock was held
+     * by another build. Reuses the fast initial backoff so a peer build that
+     * finishes (or dies) is picked up promptly, without a dedicated knob.
+     */
+    private long contentionRecheckSeconds() {
+        return props.limits().imageStaleRebuildInitialBackoffSeconds();
     }
 
     /** Run the label-reading inspect through the server executor and classify it. */

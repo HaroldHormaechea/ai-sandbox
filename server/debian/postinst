@@ -136,7 +136,16 @@ case "$1" in
         # single-flight never silently degrades to in-process-only (AC5/A1). Only
         # created when absent so an in-flight lock's inode is never swapped out on
         # reinstall. Path literal MUST match ImageBuildLock.DEFAULT_LOCK_PATH.
-        if [ ! -e /var/lib/ai-sandbox-server/image-build.lock ]; then
+        #
+        # Symlink safety (fix 3): the state dir is owned by the unprivileged
+        # service user, so a symlink planted at this path could trick root's
+        # `install` into creating/truncating an arbitrary target. `[ ! -e … ]` is
+        # TRUE for a dangling symlink, so it does NOT protect us — test with
+        # `[ -L … ]` (which never follows) and refuse to write through any symlink.
+        # Create only when the path is absent AND not a symlink.
+        if [ -L /var/lib/ai-sandbox-server/image-build.lock ]; then
+            echo "ai-sandbox: refusing to pre-create image-build.lock through a symlink" >&2
+        elif [ ! -e /var/lib/ai-sandbox-server/image-build.lock ]; then
             install -m 0666 -o ai-sandbox-server -g ai-sandbox-server /dev/null /var/lib/ai-sandbox-server/image-build.lock
         fi
 

@@ -809,13 +809,16 @@ class DebPostinstContractTest {
     }
 
     /**
-     * UC-103 A1 — packaging pre-creates the shared {@link
-     * com.aisandbox.server.cli.secrets.ImageBuildLock#DEFAULT_LOCK_PATH} lock
-     * file owned by the service user with mode {@code 0666}, so BOTH the root
-     * CLI and the unprivileged server can open it for writing and the
-     * cross-process single-flight never silently degrades to in-process-only
-     * (AC5). Guarded with {@code if [ ! -e … ]} so an in-flight lock's inode is
-     * never swapped out on reinstall.
+     * UC-103 A1 + fix 3 — packaging pre-creates the shared {@link
+     * com.aisandbox.server.cli.secrets.ImageBuildLock#DEFAULT_LOCK_PATH} lock file
+     * owned by the service user with mode {@code 0666}, so BOTH the root CLI and
+     * the unprivileged server can open it for writing (AC5/A1). The pre-create is
+     * SYMLINK-SAFE (fix 3): because {@code [ ! -e … ]} is TRUE for a dangling
+     * symlink, the path is first tested with {@code [ -L … ]} (which never
+     * follows) and any symlink is refused, so a symlink planted in the
+     * service-user-owned state dir can never trick root's {@code install} into
+     * writing through to an arbitrary target. It still only creates when the real
+     * file is absent, so a live lock's inode is not swapped on reinstall.
      */
     @Test
     void postinst_precreates_the_shared_image_build_lock_world_writable() throws IOException {
@@ -826,9 +829,12 @@ class DebPostinstContractTest {
                 .containsPattern(
                         "install\\s+-m\\s+0666\\s+-o\\s+ai-sandbox-server\\s+-g\\s+ai-sandbox-server\\s+/dev/null\\s+/var/lib/ai-sandbox-server/image-build\\.lock");
         assertThat(code)
-                .as(
-                        "UC-103 A1 — the lock pre-create MUST be guarded so a live lock's inode is not swapped on reinstall")
-                .contains("if [ ! -e /var/lib/ai-sandbox-server/image-build.lock ]; then");
+                .as("fix 3 — the lock pre-create MUST refuse to write through a symlink ([ -L … ] guard, since "
+                        + "[ ! -e … ] is true for a dangling symlink)")
+                .containsPattern("\\[\\s+-L\\s+/var/lib/ai-sandbox-server/image-build\\.lock\\s+\\]");
+        assertThat(code)
+                .as("UC-103 A1 — the lock pre-create MUST still be guarded so a live lock's inode is not swapped")
+                .contains("[ ! -e /var/lib/ai-sandbox-server/image-build.lock ]");
     }
 
     /**

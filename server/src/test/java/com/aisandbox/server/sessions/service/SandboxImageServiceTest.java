@@ -527,16 +527,23 @@ class SandboxImageServiceTest {
     }
 
     /**
-     * AC4c / AC11 — a repeatedly-failing rebuild retries in a BOUNDED way: no
-     * tight loop and no permanent give-up after a single failure. Driving the
-     * {@link SandboxImageService.DelayedRunner} seam synchronously, the chain
-     * runs exactly {@code imageStaleRebuildMaxAttempts} attempts this JVM run
-     * (each failure {@code retry_scheduled} until the last), then stops — the
-     * state never flips to FAILED, so the old image keeps serving throughout.
+     * AC4c / AC11 + fix 2 — a repeatedly-failing rebuild retries in a
+     * BOUNDED-rate but UNBOUNDED-duration way: the first {@code
+     * imageStaleRebuildMaxAttempts} attempts use exponential backoff, after which
+     * the cadence drops to the slow fixed {@code imageStaleRebuildSlowIntervalSeconds}
+     * interval and keeps going — the server never permanently gives up while it
+     * runs, so a long outage still self-heals without a restart. The build here
+     * finally succeeds one attempt INTO the slow phase, proving the chain survived
+     * past the fast cap. The gate state stays READY throughout (old image keeps
+     * serving), and exactly one audit entry is emitted per failed attempt.
      */
     @Test
-    void failed_rebuild_retries_bounded_then_gives_up_this_jvm_run(@TempDir Path tmp) throws Exception {
-        int maxAttempts = props().limits().imageStaleRebuildMaxAttempts();
+    void failed_rebuild_retries_fast_then_slow_interval_without_giving_up(@TempDir Path tmp) throws Exception {
+        int fastAttempts = props().limits().imageStaleRebuildMaxAttempts();
+        long slowInterval = props().limits().imageStaleRebuildSlowIntervalSeconds();
+        long initialBackoff = props().limits().imageStaleRebuildInitialBackoffSeconds();
+        int succeedOnAttempt = fastAttempts + 1; // one attempt into the slow phase
+
         ProcessExecutor executor = mock(ProcessExecutor.class);
         RecordingAudit audit = new RecordingAudit();
         AtomicInteger buildCount = new AtomicInteger();
@@ -544,59 +551,65 @@ class SandboxImageServiceTest {
         when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
             List<String> argv = inv.getArgument(0);
             if (isClassifyInspect(argv)) {
-                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // STALE
+                return new ProcessExecutor.Result(0, STALE_LABEL, ""); // STALE on every re-classify
             }
             if (isBuild(argv)) {
-                buildCount.incrementAndGet();
-                return new ProcessExecutor.Result(2, "", "still failing"); // every attempt fails
+                int n = buildCount.incrementAndGet();
+                return n < succeedOnAttempt
+                        ? new ProcessExecutor.Result(2, "", "still failing")
+                        : new ProcessExecutor.Result(0, "", ""); // succeeds one attempt into the slow phase
             }
             return new ProcessExecutor.Result(0, "", "");
         });
 
         SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
         svc.setLockPath(tmp.resolve("image-build.lock"));
-        // Run each scheduled retry immediately (deterministic — ignore the delay).
-        svc.setDelayedRunner((task, delay, unit) -> task.run());
+        // Record each scheduled delay and run every retry synchronously (ignoring
+        // the real wall-clock delay) so the chain drives deterministically.
+        List<Long> delays = new CopyOnWriteArrayList<>();
+        svc.setDelayedRunner((task, delay, unit) -> {
+            delays.add(unit.toSeconds(delay));
+            task.run();
+        });
 
         assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
-
-        // Wait for the whole bounded chain to drain.
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (buildCount.get() < maxAttempts && System.nanoTime() < deadline) {
-            Thread.sleep(10);
-        }
+        awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.SUCCEEDED);
 
         assertThat(buildCount.get())
-                .as("the retry chain must run exactly imageStaleRebuildMaxAttempts attempts, then stop (no tight loop)")
-                .isEqualTo(maxAttempts);
-        // Give any erroneous extra retry a moment to (not) fire.
-        Thread.sleep(100);
-        assertThat(buildCount.get())
-                .as("no permanent tight loop — the chain stops after the cap this JVM run")
-                .isEqualTo(maxAttempts);
-
-        // Every attempt audited a fail; every non-final failure scheduled a retry.
-        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "fail")).isEqualTo(maxAttempts);
-        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "retry_scheduled"))
-                .as("a retry is scheduled after each failure except the last (no give-up after one failure)")
-                .isEqualTo(maxAttempts - 1L);
-        // The spawn gate stayed READY the whole time (old image usable).
+                .as("the chain must survive past the fast cap and succeed in the slow phase")
+                .isEqualTo(succeedOnAttempt);
+        // One audit entry per FAILED attempt (the fast attempts); then one ok.
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "fail"))
+                .as("exactly one audit entry per failed attempt")
+                .isEqualTo(fastAttempts);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "ok")).isEqualTo(1);
+        // fix 2 — after the fast attempts the cadence became the slow fixed
+        // interval rather than giving up: one schedule per failed attempt, the
+        // first at the initial fast backoff and the last at the slow interval.
+        assertThat(delays).hasSize(fastAttempts);
+        assertThat(delays.get(0))
+                .as("the first retry uses the initial fast backoff")
+                .isEqualTo(initialBackoff);
+        assertThat(delays.get(delays.size() - 1))
+                .as("fix 2 — after the fast attempts the cadence is the slow fixed interval (never give up)")
+                .isEqualTo(slowInterval);
         assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
-        assertThat(svc.staleRebuildStatus()).isEqualTo(SandboxImageService.StaleRebuildStatus.FAILED);
     }
 
     /**
-     * AC5 / AC11 + A2 — the cross-process single-flight guard. When another
-     * build already holds the shared {@link ImageBuildLock} (the CLI {@code
-     * onboard --rebuild-image}, or a still-running {@code docker build} from a
-     * JVM that died mid-rebuild), the background stale rebuild acquires it
-     * NON-BLOCKING, sees the contention, and SKIPS — it never starts a second
-     * concurrent build and it never wedges. The skip is audited distinctly
-     * ({@code skipped_locked}).
+     * AC5 + fix 1 — on contention the chain must NOT end. When another build
+     * already holds the shared {@link ImageBuildLock}, the background rebuild
+     * acquires it NON-BLOCKING, sees the contention, audits {@code skipped_locked},
+     * and schedules another re-check WITHOUT consuming a retry attempt — so that
+     * if the other build later fails or its process is killed the image still gets
+     * rebuilt, rather than staying stale until the next server restart. It never
+     * starts a second concurrent build while the lock is held.
      */
     @Test
-    void stale_rebuild_skips_when_another_build_holds_the_lock(@TempDir Path tmp) throws Exception {
+    void stale_rebuild_on_contention_reschedules_a_recheck_without_consuming_an_attempt(@TempDir Path tmp)
+            throws Exception {
         Path lock = tmp.resolve("image-build.lock");
+        long initialBackoff = props().limits().imageStaleRebuildInitialBackoffSeconds();
         ProcessExecutor executor = mock(ProcessExecutor.class);
         RecordingAudit audit = new RecordingAudit();
         AtomicInteger buildCount = new AtomicInteger();
@@ -615,8 +628,15 @@ class SandboxImageServiceTest {
         SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
         svc.setLockPath(lock);
 
-        // Simulate "another process is already building" by holding the SAME
-        // OS lock for the whole stale-rebuild attempt.
+        // Capture the re-check the contention path schedules (do NOT run it), so we
+        // can assert it was scheduled rather than the chain being ended.
+        AtomicReference<Runnable> recheck = new AtomicReference<>();
+        List<Long> delays = new CopyOnWriteArrayList<>();
+        svc.setDelayedRunner((task, delay, unit) -> {
+            delays.add(unit.toSeconds(delay));
+            recheck.set(task);
+        });
+
         try (ImageBuildLock.Handle other = ImageBuildLock.tryAcquire(lock)) {
             assertThat(other.acquired())
                     .as("test precondition — the simulated other builder must hold the lock")
@@ -624,6 +644,11 @@ class SandboxImageServiceTest {
 
             assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
             awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.SKIPPED_LOCKED);
+            // Let the post-status schedule settle (it fires microseconds later).
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (recheck.get() == null && System.nanoTime() < deadline) {
+                Thread.sleep(10);
+            }
         }
 
         assertThat(buildCount.get())
@@ -632,6 +657,64 @@ class SandboxImageServiceTest {
         assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "skipped_locked"))
                 .as("the skip must be audited distinctly")
                 .isEqualTo(1);
+        // fix 1 — a re-check was SCHEDULED (the chain continues), at the contention
+        // re-check cadence, and NO failed attempt was consumed.
+        assertThat(recheck.get())
+                .as("fix 1 — contention must schedule a re-check, not end the chain")
+                .isNotNull();
+        assertThat(delays).containsExactly(initialBackoff);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "fail"))
+                .as("contention must NOT count as a failed attempt")
+                .isZero();
+        assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
+    }
+
+    /**
+     * fix 1 — every scheduled run re-classifies the image after taking the lock
+     * and finishes WITHOUT building when it is already CURRENT, so a peer
+     * process's successful build is never pointlessly repeated. Here {@code warm()}
+     * sees STALE and triggers the rebuild, but by the time the background attempt
+     * holds the lock the image has been relabelled CURRENT (another build finished
+     * first) — the attempt must skip the build and audit {@code already_current}.
+     */
+    @Test
+    void stale_rebuild_skips_the_build_when_reclassify_finds_image_already_current(@TempDir Path tmp) throws Exception {
+        ProcessExecutor executor = mock(ProcessExecutor.class);
+        RecordingAudit audit = new RecordingAudit();
+        AtomicInteger classifyCount = new AtomicInteger();
+        AtomicInteger buildCount = new AtomicInteger();
+
+        when(executor.run(anyList(), any(), any(Duration.class))).thenAnswer(inv -> {
+            List<String> argv = inv.getArgument(0);
+            if (isClassifyInspect(argv)) {
+                // First classify (warm()) sees STALE; the re-classify under the
+                // lock sees CURRENT (a peer build completed in between).
+                int n = classifyCount.incrementAndGet();
+                return n == 1
+                        ? new ProcessExecutor.Result(0, STALE_LABEL, "")
+                        : new ProcessExecutor.Result(0, VERSION, ""); // label == version ⇒ CURRENT
+            }
+            if (isBuild(argv)) {
+                buildCount.incrementAndGet();
+            }
+            return new ProcessExecutor.Result(0, "", "");
+        });
+
+        SandboxImageService svc = new SandboxImageService(executor, locatorAt(Path.of("/repo")), props(), audit);
+        svc.setLockPath(tmp.resolve("image-build.lock"));
+
+        assertThat(svc.warm()).isEqualTo(SandboxImageState.READY);
+        awaitStaleRebuild(svc, SandboxImageService.StaleRebuildStatus.SUCCEEDED);
+
+        assertThat(buildCount.get())
+                .as("fix 1 — an already-CURRENT image under the lock must NOT be rebuilt")
+                .isZero();
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "already_current"))
+                .as("the no-op-because-already-current outcome is audited distinctly")
+                .isEqualTo(1);
+        assertThat(audit.count(AuditAction.SANDBOX_IMAGE_STALE_REBUILD, "ok"))
+                .as("no build ran, so no ok(build) line")
+                .isZero();
         assertThat(svc.state()).isEqualTo(SandboxImageState.READY);
     }
 

@@ -12,7 +12,6 @@ import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
-import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -33,12 +32,13 @@ import org.junit.jupiter.api.io.TempDir;
  *       {@link Mode#DEGRADED} <em>without throwing</em>, so every build path
  *       that works today keeps working on its in-process guard alone — lock
  *       availability is never a precondition for building (AC6).</li>
- *   <li><b>A1</b> — a lock file that already exists with a restrictive mode
- *       (as root would create it under a tight umask) is STILL lockable: the
- *       helper widens it to {@code rw-rw-rw-} so the other (unprivileged) uid
- *       can open it for writing, rather than silently falling to the degraded
- *       in-process-only path and defeating the at-most-one-build guarantee
- *       across processes.</li>
+ *   <li><b>A1 / symlink safety (fix 3)</b> — a freshly-created lock file is made
+ *       world read-write so both uids can lock it, but a PRE-EXISTING file is
+ *       used as-is and NEVER chmodded ({@code setPosixFilePermissions} follows
+ *       symlinks, so a root chmod through a service-user-planted symlink would
+ *       expose an arbitrary target). A symlink at the lock path is refused
+ *       ({@link Mode#DEGRADED}) rather than followed. Cross-user sharing for a
+ *       pre-existing file comes from the packaging {@code 0666} pre-create.</li>
  *   <li>The bounded-wait {@link ImageBuildLock#acquire(Path, Duration) acquire}
  *       used by the operator/first-spawn paths returns {@link Mode#CONTENDED}
  *       when the wait elapses while another holder keeps the lock.</li>
@@ -115,38 +115,55 @@ class ImageBuildLockTest {
         }
     }
 
-    // ── A1 — cross-user shareability: a restrictive file is still lockable ─
+    // ── A1 / fix 3 — pre-existing file used as-is, never chmodded ─────────
 
     @Test
-    void restrictive_mode_lock_file_is_still_lockable_and_widened(@TempDir Path dir) throws IOException {
-        assumeTrue(posixSupported(dir), "POSIX FS required to exercise the cross-user (A1) mode-widening path");
+    void pre_existing_restrictive_regular_file_is_lockable_and_not_chmodded(@TempDir Path dir) throws IOException {
+        assumeTrue(posixSupported(dir), "POSIX FS required to exercise the symlink-safety (fix 3) no-chmod path");
         Path lock = lockFileIn(dir);
-        // Simulate the file root created first under a tight umask: owner-only.
+        // A pre-existing owner-only file (as root would create it under a tight umask).
         Files.createFile(lock, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-        assertThat(Files.getPosixFilePermissions(lock))
-                .as("precondition — the fixture starts owner-only (0600)")
-                .containsExactlyInAnyOrderElementsOf(PosixFilePermissions.fromString("rw-------"));
 
         try (Handle h = ImageBuildLock.tryAcquire(lock)) {
-            // A1 — must NOT silently degrade to in-process-only: the file is
-            // opened + locked despite the restrictive starting mode.
+            // The owning uid can still lock its own pre-existing regular file.
             assertThat(h.mode())
-                    .as("A1 — a restrictive pre-existing lock file must still be lockable, not DEGRADED")
+                    .as("a pre-existing regular lock file must still be lockable by its owner")
                     .isEqualTo(Mode.ACQUIRED);
         }
 
-        // A1 — the helper widened the perms so the OTHER uid (the unprivileged
-        // server vs. the root CLI) can open it for writing on its own side.
-        Set<PosixFilePermission> widened = Files.getPosixFilePermissions(lock);
-        assertThat(widened)
-                .as("A1 — the lock file must be widened to rw-rw-rw- so both uids can open+lock it")
-                .contains(
-                        PosixFilePermission.OWNER_READ,
-                        PosixFilePermission.OWNER_WRITE,
-                        PosixFilePermission.GROUP_READ,
-                        PosixFilePermission.GROUP_WRITE,
-                        PosixFilePermission.OTHERS_READ,
-                        PosixFilePermission.OTHERS_WRITE);
+        // fix 3 — a PRE-EXISTING file must NOT be chmodded: setPosixFilePermissions
+        // follows symlinks, so widening here would be a root symlink-attack vector.
+        // Cross-user sharing is instead guaranteed by the packaging 0666 pre-create.
+        assertThat(Files.getPosixFilePermissions(lock))
+                .as("fix 3 — a pre-existing lock file's mode must be left untouched (no widening chmod)")
+                .containsExactlyInAnyOrderElementsOf(PosixFilePermissions.fromString("rw-------"));
+    }
+
+    // ── fix 3 — a symlink at the lock path is refused, never followed ─────
+
+    @Test
+    void symlink_at_lock_path_degrades_and_never_touches_the_target(@TempDir Path dir) throws IOException {
+        assumeTrue(posixSupported(dir), "POSIX FS required for the symlink-safety (fix 3) path");
+        Path target = dir.resolve("victim");
+        Files.createFile(target, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        Path link = lockFileIn(dir);
+        Files.createSymbolicLink(link, target);
+
+        try (Handle h = ImageBuildLock.tryAcquire(link)) {
+            assertThat(h.mode())
+                    .as("fix 3 — a symlink at the lock path must NOT be followed; degrade instead")
+                    .isEqualTo(Mode.DEGRADED);
+        }
+
+        // The root-chmod/open-through-symlink vector is closed: the target is
+        // untouched — its restrictive mode was not widened and it was not
+        // created/opened/truncated through the link.
+        assertThat(Files.getPosixFilePermissions(target))
+                .as("fix 3 — the symlink target must never be chmodded (no follow)")
+                .containsExactlyInAnyOrderElementsOf(PosixFilePermissions.fromString("rw-------"));
+        assertThat(Files.size(target))
+                .as("fix 3 — the symlink target must never be created/truncated through the link")
+                .isZero();
     }
 
     @Test

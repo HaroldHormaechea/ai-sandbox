@@ -271,9 +271,11 @@ spawning stays available on the **old** image meanwhile (no 503, no blocking
 wait), and once the rebuild completes new spawns pick up the fresh image while
 already-running sessions are untouched. A **failed** background rebuild leaves
 the old image usable, is audited distinctly (`sandbox_image_stale_rebuild`), and
-is retried with bounded exponential backoff (it never busy-loops and never gives
-up after a single failure; the next server start re-detects stale and starts
-over). At most one build runs at a time across processes: the background
+is retried: first a few fast exponential-backoff attempts (a transient blip
+self-heals in minutes), then — rather than giving up — it keeps retrying at a
+slow fixed interval (6&nbsp;h) for as long as the server runs, so even a
+prolonged outage recovers on its own without waiting for a restart. It never
+busy-loops and never permanently gives up. At most one build runs at a time across processes: the background
 rebuild, the cold *absent*-image build, and the CLI `onboard --rebuild-image[-if-stale]`
 rebuild all coordinate through a shared OS file lock. An **absent** (not merely
 stale) image is still built on first need exactly as before.
